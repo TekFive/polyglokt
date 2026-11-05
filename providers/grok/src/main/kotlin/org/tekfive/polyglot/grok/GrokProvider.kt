@@ -68,6 +68,8 @@ class GrokProvider(
         const val CONVERSATION_ID_HEADER = "x-grok-conv-id"
 
         val CAPABILITIES = setOf(
+            Capability.INFERENCE_SPEED_STANDARD,
+            Capability.INFERENCE_SPEED_FAST,
             Capability.PROMPT_CACHING,
             Capability.CACHE_KEY,
             Capability.CHAT,

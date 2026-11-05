@@ -57,6 +57,8 @@ import org.tekfive.polyglot.ResponseFormat
 import org.tekfive.polyglot.StreamEvent
 import org.tekfive.polyglot.ToolChoice
 import org.tekfive.polyglot.Usage
+import org.tekfive.polyglot.InferenceSpeed
+import org.tekfive.polyglot.validateInferenceSpeed
 import org.tekfive.polyglot.validateCaching
 import java.time.Duration
 
@@ -102,11 +104,13 @@ class OpenAiProvider private constructor(
         val toolCalls = linkedMapOf<Int, MutableToolCall>()
         var usage = Usage()
         var finishReason = FinishReason.UNKNOWN
+        val metadata = mutableMapOf<String, String>()
 
         sdkCall { client.chat().completions().createStreaming(request.toSdk()) }.use { response ->
             val iterator = response.stream().iterator()
             while (iterator.hasNext()) {
                 val chunk = iterator.next()
+                chunk.serviceTier().orElse(null)?.let { metadata["serviceTier"] = it.asString() }
                 chunk.usage().orElse(null)?.let { usage = it.toUsage() }
                 for (choice in chunk.choices()) {
                     choice.finishReason().orElse(null)?.let { finishReason = it.asString().toFinishReason() }
@@ -141,6 +145,7 @@ class OpenAiProvider private constructor(
                     },
                     usage,
                     finishReason,
+                    providerMetadata = metadata.toMap(),
                 ),
             ),
         )
@@ -164,6 +169,7 @@ class OpenAiProvider private constructor(
 
     private fun ChatRequest.toSdk(): ChatCompletionCreateParams {
         validateCaching(this@OpenAiProvider)
+        validateInferenceSpeed(this@OpenAiProvider)
         val builder = ChatCompletionCreateParams.builder().model(target.model)
         caching?.let { cache ->
             cache.key?.let { builder.putAdditionalBodyProperty("prompt_cache_key", JsonValue.from(it)) }
@@ -207,6 +213,11 @@ class OpenAiProvider private constructor(
                     )
                 } }
             }
+        }
+        options.inferenceSpeed?.let {
+            builder.serviceTier(ChatCompletionCreateParams.ServiceTier.of(
+                if (it == InferenceSpeed.STANDARD) "default" else "fast",
+            ))
         }
         options.temperature?.let(builder::temperature)
         options.maxOutputTokens?.let { builder.maxCompletionTokens(it.toLong()) }
@@ -281,7 +292,10 @@ class OpenAiProvider private constructor(
             if (request.responseFormat != ResponseFormat.Text && text.isNotBlank()) {
                 runCatching { JSON.parseToJsonElement(text) }.getOrNull()
             } else null,
-            mapOf("requestId" to id()),
+            buildMap {
+                put("requestId", id())
+                serviceTier().orElse(null)?.let { put("serviceTier", it.asString()) }
+            },
         )
     }
 
@@ -350,6 +364,8 @@ class OpenAiProvider private constructor(
     companion object {
         val ID = ProviderId("openai")
         val CAPABILITIES = setOf(
+            Capability.INFERENCE_SPEED_STANDARD,
+            Capability.INFERENCE_SPEED_FAST,
             Capability.PROMPT_CACHING,
             Capability.CACHE_KEY,
             Capability.CACHE_TTL,

@@ -110,6 +110,7 @@ class PolyglotClient(
 
     private fun requireCapabilities(provider: ChatProvider, request: ChatRequest, streaming: Boolean = false) {
         request.validateCaching(provider)
+        request.validateInferenceSpeed(provider)
         val required = buildSet {
             add(Capability.CHAT)
             if (streaming) add(Capability.STREAMING)

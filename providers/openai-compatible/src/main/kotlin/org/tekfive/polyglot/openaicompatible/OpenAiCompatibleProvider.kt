@@ -54,6 +54,8 @@ import org.tekfive.polyglot.ReasoningEffort
 import org.tekfive.polyglot.ResponseFormat
 import org.tekfive.polyglot.StreamEvent
 import org.tekfive.polyglot.ToolChoice
+import org.tekfive.polyglot.InferenceSpeed
+import org.tekfive.polyglot.validateInferenceSpeed
 import org.tekfive.polyglot.validateCaching
 import java.time.Duration
 import org.tekfive.polyglot.Usage
@@ -121,6 +123,7 @@ class OpenAiCompatibleProvider(
             val reasoning = StringBuilder()
             var finishReason = FinishReason.UNKNOWN
             var usage = Usage()
+            val metadata = mutableMapOf<String, String>()
             val toolCalls = linkedMapOf<Int, MutableToolCall>()
 
             while (!source.exhausted()) {
@@ -132,6 +135,7 @@ class OpenAiCompatibleProvider(
 
                 val event = runCatching { json.parseToJsonElement(data).jsonObject }
                     .getOrElse { throw providerError(ProviderErrorKind.INVALID_RESPONSE, "Invalid SSE event", it) }
+                event["service_tier"]?.jsonPrimitive?.contentOrNull?.let { metadata["serviceTier"] = it }
                 event["error"]?.let { throw providerError(ProviderErrorKind.UNKNOWN, it.toString()) }
                 event["usage"]?.takeUnless { it is JsonNull }?.jsonObject?.let { usage = parseUsage(it) }
                 val choice = event["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: continue
@@ -171,6 +175,7 @@ class OpenAiCompatibleProvider(
                         finishReason,
                         reasoning = reasoning.toString().takeIf { it.isNotEmpty() },
                         rateLimits = httpResponse.toRateLimits(),
+                        providerMetadata = metadata.toMap(),
                     ),
                 ),
             )
@@ -199,7 +204,15 @@ class OpenAiCompatibleProvider(
 
     private fun chatBody(request: ChatRequest, stream: Boolean): JsonObject {
         request.validateCaching(this)
+        request.validateInferenceSpeed(this)
         return buildJsonObject {
+            request.options.inferenceSpeed?.let {
+                put("service_tier", when (it) {
+                    InferenceSpeed.STANDARD -> "default"
+                    InferenceSpeed.FAST -> "priority"
+                    InferenceSpeed.ULTRAFAST -> "ultrafast"
+                })
+            }
             put("model", request.target.model)
             put("stream", stream)
             if (stream) putJsonObject("stream_options") { put("include_usage", true) }
@@ -353,7 +366,10 @@ class OpenAiCompatibleProvider(
             usage = parseUsage(root["usage"]?.jsonObject),
             finishReason = choice["finish_reason"]?.jsonPrimitive?.contentOrNull.toFinishReason(),
             structuredOutput = structured,
-            providerMetadata = root["id"]?.jsonPrimitive?.contentOrNull?.let { mapOf("requestId" to it) }.orEmpty(),
+            providerMetadata = buildMap {
+                root["id"]?.jsonPrimitive?.contentOrNull?.let { put("requestId", it) }
+                root["service_tier"]?.jsonPrimitive?.contentOrNull?.let { put("serviceTier", it) }
+            },
             reasoning = message.reasoningText(),
         )
     }

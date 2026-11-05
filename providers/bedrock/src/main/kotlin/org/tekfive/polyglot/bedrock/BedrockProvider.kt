@@ -11,6 +11,8 @@ import aws.sdk.kotlin.services.bedrockruntime.model.ConversationRole
 import aws.sdk.kotlin.services.bedrockruntime.model.ConverseRequest
 import aws.sdk.kotlin.services.bedrockruntime.model.ConverseResponse
 import aws.sdk.kotlin.services.bedrockruntime.model.ConverseStreamRequest
+import aws.sdk.kotlin.services.bedrockruntime.model.ServiceTier
+import aws.sdk.kotlin.services.bedrockruntime.model.ServiceTierType
 import aws.sdk.kotlin.services.bedrockruntime.model.InferenceConfiguration
 import aws.sdk.kotlin.services.bedrockruntime.model.Message
 import aws.sdk.kotlin.services.bedrockruntime.model.SpecificToolChoice
@@ -53,6 +55,8 @@ import org.tekfive.polyglot.ProviderException
 import org.tekfive.polyglot.ProviderId
 import org.tekfive.polyglot.StreamEvent
 import org.tekfive.polyglot.ToolChoice
+import org.tekfive.polyglot.InferenceSpeed
+import org.tekfive.polyglot.validateInferenceSpeed
 import org.tekfive.polyglot.validateCaching
 import java.time.Duration
 import org.tekfive.polyglot.Usage
@@ -86,6 +90,7 @@ class BedrockProvider private constructor(
         val reasoning = StringBuilder()
         val toolCalls = linkedMapOf<Int, MutableToolCall>()
         var usage = Usage()
+        val metadata = mutableMapOf<String, String>()
         var finishReason = FinishReason.UNKNOWN
         try {
             client.converseStream(request.toStreamSdk()) { response ->
@@ -115,6 +120,8 @@ class BedrockProvider private constructor(
                         }
                     }
                     event.asMessageStopOrNull()?.let { finishReason = it.stopReason.value.toFinishReason() }
+                    event.asMetadataOrNull()?.serviceTier?.let { metadata["serviceTier"] = it.type.value }
+                    event.asMetadataOrNull()?.performanceConfig?.latency?.let { metadata["performanceLatency"] = it.value }
                     event.asMetadataOrNull()?.usage?.let {
                         usage = it.toUsage()
                     }
@@ -135,6 +142,7 @@ class BedrockProvider private constructor(
                     content,
                     usage,
                     finishReason,
+                    providerMetadata = metadata.toMap(),
                     reasoning = reasoning.toString().takeIf { it.isNotEmpty() },
                 ),
             ),
@@ -145,6 +153,7 @@ class BedrockProvider private constructor(
 
     internal fun ChatRequest.toSdk(): ConverseRequest {
         validateCaching(this@BedrockProvider)
+        validateInferenceSpeed(this@BedrockProvider)
         val cachePoint = caching?.let { cache ->
             require(cache.ttl == null || cache.ttl in setOf(Duration.ofMinutes(5), Duration.ofHours(1))) { "Bedrock cache TTL must be 5 minutes or 1 hour" }
             CachePointBlock {
@@ -156,6 +165,11 @@ class BedrockProvider private constructor(
             ?: if (caching != null) setOf(messages.lastIndex) else emptySet()
         return ConverseRequest {
             modelId = target.model
+            options.inferenceSpeed?.let { speed ->
+                serviceTier = ServiceTier {
+                    type = ServiceTierType.fromValue(if (speed == InferenceSpeed.STANDARD) "default" else "priority")
+                }
+            }
             system = this@toSdk.messages.flatMapIndexed { index, message ->
                 if (message.role != MessageRole.SYSTEM) emptyList() else buildList {
                     add(SystemContentBlock.Text(message.text))
@@ -202,6 +216,7 @@ class BedrockProvider private constructor(
         val request = toSdk()
         return ConverseStreamRequest {
             modelId = request.modelId
+            serviceTier = request.serviceTier
             system = request.system
             messages = request.messages
             inferenceConfig = request.inferenceConfig
@@ -229,7 +244,7 @@ class BedrockProvider private constructor(
         else -> error("Bedrock provider currently accepts text and tool content")
     }
 
-    private fun ConverseResponse.toPolyglot(request: ChatRequest): ChatResponse {
+    internal fun ConverseResponse.toPolyglot(request: ChatRequest): ChatResponse {
         val message = output?.asMessageOrNull()
             ?: throw ProviderException(ID, ProviderErrorKind.INVALID_RESPONSE, "Bedrock returned no message")
         val content = message.content.mapNotNull { block ->
@@ -250,6 +265,10 @@ class BedrockProvider private constructor(
             content,
             usage?.let { it.toUsage() } ?: Usage(),
             stopReason.value.toFinishReason(),
+            providerMetadata = buildMap {
+                serviceTier?.let { put("serviceTier", it.type.value) }
+                performanceConfig?.latency?.let { put("performanceLatency", it.value) }
+            },
             reasoning = reasoning.takeIf { it.isNotEmpty() },
         )
     }
@@ -295,6 +314,8 @@ class BedrockProvider private constructor(
     companion object {
         val ID = ProviderId("bedrock")
         val CAPABILITIES = setOf(
+            Capability.INFERENCE_SPEED_STANDARD,
+            Capability.INFERENCE_SPEED_FAST,
             Capability.PROMPT_CACHING,
             Capability.CACHE_TTL,
             Capability.CACHE_BREAKPOINTS,

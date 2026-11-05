@@ -55,6 +55,8 @@ import org.tekfive.polyglot.ReasoningEffort
 import org.tekfive.polyglot.ResponseFormat
 import org.tekfive.polyglot.StreamEvent
 import org.tekfive.polyglot.ToolChoice
+import org.tekfive.polyglot.InferenceSpeed
+import org.tekfive.polyglot.validateInferenceSpeed
 import org.tekfive.polyglot.validateCaching
 import java.time.Duration
 import org.tekfive.polyglot.Usage
@@ -88,11 +90,20 @@ class AnthropicProvider private constructor(
 
     override fun stream(request: ChatRequest): Flow<StreamEvent> = flow {
         val accumulator = MessageAccumulator.create()
+        var speed: String? = null
         sdkCall { client.messages().createStreaming(request.toSdk()) }.use { response ->
             val iterator = response.stream().iterator()
             while (iterator.hasNext()) {
                 val event = iterator.next()
                 accumulator.accumulate(event)
+                if (event.isMessageStart()) {
+                    event.asMessageStart().message().usage()._additionalProperties()["speed"]
+                        ?.asString()?.orElse(null)?.let { speed = it }
+                }
+                if (event.isMessageDelta()) {
+                    event.asMessageDelta().usage()._additionalProperties()["speed"]
+                        ?.asString()?.orElse(null)?.let { speed = it }
+                }
                 if (event.isContentBlockStart()) {
                     val block = event.asContentBlockStart()
                     if (block.contentBlock().isToolUse()) {
@@ -115,7 +126,10 @@ class AnthropicProvider private constructor(
                 }
             }
         }
-        emit(StreamEvent.Completed(accumulator.message().toPolyglot(request)))
+        val result = accumulator.message().toPolyglot(request)
+        emit(StreamEvent.Completed(result.copy(
+            providerMetadata = result.providerMetadata + speed?.let { mapOf("inferenceSpeed" to it) }.orEmpty(),
+        )))
     }.flowOn(Dispatchers.IO)
 
     override fun close() = client.close()
@@ -123,6 +137,7 @@ class AnthropicProvider private constructor(
     @Suppress("DEPRECATION")
     private fun ChatRequest.toSdk(): MessageCreateParams {
         validateCaching(this@AnthropicProvider)
+        validateInferenceSpeed(this@AnthropicProvider)
         val cacheControl = caching?.let { cache ->
             require(cache.ttl == null || cache.ttl in setOf(Duration.ofMinutes(5), Duration.ofHours(1))) { "Anthropic cache TTL must be 5 minutes or 1 hour" }
             CacheControlEphemeral.builder().apply {
@@ -190,6 +205,12 @@ class AnthropicProvider private constructor(
             builder.addMessage(MessageParam.builder().role(role).contentOfBlockParams(blocks).build())
         }
 
+        options.inferenceSpeed?.let {
+            builder.putAdditionalBodyProperty("speed", JsonValue.from(it.name.lowercase()))
+            if (it == InferenceSpeed.FAST) {
+                builder.putAdditionalHeader("anthropic-beta", "fast-mode-2026-02-01")
+            }
+        }
         options.temperature?.let(builder::temperature)
         options.topP?.let(builder::topP)
         options.topK?.let { builder.topK(it.toLong()) }
@@ -265,7 +286,10 @@ class AnthropicProvider private constructor(
             if (request.responseFormat is ResponseFormat.JsonSchema && text.isNotBlank()) {
                 runCatching { JSON.parseToJsonElement(text) }.getOrNull()
             } else null,
-            mapOf("requestId" to id()),
+            buildMap {
+                put("requestId", id())
+                usage()._additionalProperties()["speed"]?.asString()?.orElse(null)?.let { put("inferenceSpeed", it) }
+            },
             reasoning.takeIf { it.isNotEmpty() },
         )
     }
@@ -317,6 +341,8 @@ class AnthropicProvider private constructor(
 
         val ID = ProviderId("anthropic")
         val CAPABILITIES = setOf(
+            Capability.INFERENCE_SPEED_STANDARD,
+            Capability.INFERENCE_SPEED_FAST,
             Capability.PROMPT_CACHING,
             Capability.CACHE_TTL,
             Capability.CACHE_BREAKPOINTS,

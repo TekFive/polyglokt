@@ -37,14 +37,14 @@ repositories {
 }
 
 dependencies {
-    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.2.0")
-    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.2.0")
+    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.2.1")
+    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.2.1")
     // Add only what you use:
-    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.2.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.2.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.2.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.2.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.2.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.2.1")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.2.1")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.2.1")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.2.1")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.2.1")
 }
 ```
 
@@ -59,7 +59,7 @@ repositories {
 }
 
 dependencies {
-    val polyglotKtVersion = "v1.2.0" // release tag or commit hash
+    val polyglotKtVersion = "v1.2.1" // release tag or commit hash
     implementation("com.github.TekFive.polyglotkt:polyglotkt-core:$polyglotKtVersion")
     implementation("com.github.TekFive.polyglotkt:polyglotkt-grok:$polyglotKtVersion")
 }
@@ -184,6 +184,73 @@ val request = ChatRequest(
     messages = listOf(Message.user("Hello")),
 )
 ```
+
+### Inference speed
+
+Request faster serving independently of the model and reasoning effort:
+
+```kotlin
+val request = ChatRequest(
+    target = ModelTarget(OpenAiProvider.ID, "your-model"),
+    messages = listOf(Message.user("Explain this code")),
+    options = GenerationOptions(
+        inferenceSpeed = InferenceSpeed.FAST,
+        reasoningEffort = ReasoningEffort.HIGH,
+    ),
+)
+```
+
+`inferenceSpeed` defaults to `null`, which leaves provider defaults unchanged. `STANDARD`
+explicitly selects standard serving; it is different from inheriting an account or project
+default. The same options work in `Conversation` and are retained across fallback targets.
+`FAST` and `ULTRAFAST` can incur premium charges. Speeds are serving preferences, not latency
+guarantees, and do not change the selected model or reasoning effort.
+
+| Adapter | `STANDARD` | `FAST` | `ULTRAFAST` |
+| --- | --- | --- | --- |
+| OpenAI (Chat Completions) | `service_tier: default` | `service_tier: fast` | Unsupported |
+| Anthropic | `speed: standard` | `speed: fast`, with the fast-mode beta header | Unsupported |
+| Grok | `service_tier: default` | `service_tier: priority` | Unsupported |
+| Gemini Developer API | `serviceTier: standard` | `serviceTier: priority` | Unsupported |
+| Gemini on Vertex AI | Shared Standard PayGo | Shared Priority PayGo | Unsupported |
+| Bedrock Converse | `serviceTier.type: default` | `serviceTier.type: priority` | Unsupported |
+| OpenAI-compatible | Opt in: `service_tier: default` | Opt in: `service_tier: priority` | Opt in: `service_tier: ultrafast` |
+
+Vertex requests with an explicit speed use shared serving, bypassing provisioned throughput;
+`null` preserves normal routing. Bedrock uses service tiers, not the separate model-specific
+`performanceConfig.latency` optimization.
+
+Support still depends on the selected model, account, and region. Adapters reject unsupported
+levels with `UnsupportedCapabilityException` before sending a request; providers validate
+model-specific availability. OpenAI's Ultrafast mode is documented for Responses, while this
+adapter uses Chat Completions. The enum includes `ULTRAFAST` for endpoints that support it.
+
+Generic OpenAI-compatible endpoints must explicitly enable each supported level through
+`capabilities`, using `Capability.INFERENCE_SPEED_STANDARD`, `Capability.INFERENCE_SPEED_FAST`,
+and/or `Capability.INFERENCE_SPEED_ULTRAFAST`. Compatibility with the chat wire format alone
+does not imply support for serving tiers. Typed speed cannot be combined with raw serving
+controls such as `speed`, `service_tier`, `serviceTier`, or `performanceConfig` in `providerOptions`.
+
+Providers may downgrade serving under load. Both `complete` and the final `StreamEvent.Completed`
+expose reported serving information in `ChatResponse.providerMetadata`:
+
+- `serviceTier`: the provider's returned tier for OpenAI, compatible endpoints, Grok, Bedrock,
+  and Gemini's `x-gemini-service-tier` response header.
+- `inferenceSpeed`: Anthropic's returned `usage.speed`.
+- `trafficType`: Gemini's returned traffic type, including Vertex's PayGo routing result.
+- `performanceLatency`: Bedrock's returned latency configuration, when present.
+
+Values are preserved as returned by the provider. Missing metadata stays absent; it is never
+inferred from the requested speed. The library does not silently replace an unsupported speed
+with a lower one or retry at a lower tier.
+
+Provider references: [OpenAI Fast mode](https://developers.openai.com/api/docs/guides/fast-mode),
+[OpenAI Ultrafast mode](https://developers.openai.com/api/docs/guides/ultrafast-mode),
+[Anthropic Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode),
+[Grok Priority Processing](https://docs.x.ai/developers/advanced-api-usage/priority-processing),
+[Gemini service tiers](https://blog.google/innovation-and-ai/technology/developers-tools/introducing-flex-and-priority-inference/),
+[Vertex Priority PayGo](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/priority-paygo),
+and [Bedrock service tiers](https://docs.aws.amazon.com/bedrock/latest/userguide/service-tiers-inference.html).
 
 ### Prompt caching and reusable context
 

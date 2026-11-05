@@ -40,6 +40,12 @@ enum class Capability {
     CACHE_TTL,
     CACHE_BREAKPOINTS,
     CACHED_CONTENT,
+    /** The adapter can explicitly request standard serving; model availability is provider-defined. */
+    INFERENCE_SPEED_STANDARD,
+    /** The adapter can request premium fast serving; model availability is provider-defined. */
+    INFERENCE_SPEED_FAST,
+    /** The adapter can request ultrafast serving; model availability is provider-defined. */
+    INFERENCE_SPEED_ULTRAFAST,
 }
 
 enum class MessageRole {
@@ -155,6 +161,8 @@ data class GenerationOptions(
     val presencePenalty: Double? = null,
     val frequencyPenalty: Double? = null,
     val reasoningEffort: ReasoningEffort? = null,
+    /** Null preserves provider defaults. Faster serving can incur premium charges. */
+    val inferenceSpeed: InferenceSpeed? = null,
 ) {
     init {
         maxOutputTokens?.let { require(it > 0) { "maxOutputTokens must be positive" } }

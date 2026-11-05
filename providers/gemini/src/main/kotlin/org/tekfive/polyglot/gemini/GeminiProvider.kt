@@ -51,6 +51,8 @@ import org.tekfive.polyglot.ToolChoice
 import org.tekfive.polyglot.CachedContentProvider
 import org.tekfive.polyglot.CachedContentHandle
 import org.tekfive.polyglot.CreateCachedContentRequest
+import org.tekfive.polyglot.InferenceSpeed
+import org.tekfive.polyglot.validateInferenceSpeed
 import org.tekfive.polyglot.validateCaching
 import com.google.genai.types.CreateCachedContentConfig
 import com.google.genai.types.UpdateCachedContentConfig
@@ -77,8 +79,9 @@ class GeminiConfig(
     override fun toString() = "GeminiConfig(apiKey=${if (apiKey == null) null else "<redacted>"}, vertexAi=$vertexAi, project=$project, location=$location)"
 }
 
-class GeminiProvider private constructor(
+class GeminiProvider internal constructor(
     private val client: Client,
+    private val vertexAi: Boolean,
 ) : ChatProvider, EmbeddingProvider, CachedContentProvider, AutoCloseable {
     constructor(config: GeminiConfig) : this(
         Client.builder()
@@ -91,6 +94,7 @@ class GeminiProvider private constructor(
                 config.httpClient?.let { clientOptions(ClientOptions.builder().customHttpClient(it).build()) }
             }
             .build(),
+        config.vertexAi,
     )
 
     override val id = ID
@@ -106,11 +110,13 @@ class GeminiProvider private constructor(
         val content = mutableListOf<ContentPart>()
         val text = StringBuilder()
         var usage = Usage()
+        val metadata = mutableMapOf<String, String>()
         var finishReason = FinishReason.UNKNOWN
         val config = request.toConfig()
         sdkCall { client.models.generateContentStream(request.target.model, request.toContents(), config) }
             .use { stream ->
                 for (chunk in stream) {
+                    metadata.putAll(chunk.servingMetadata())
                     chunk.usageMetadata().orElse(null)?.let {
                         usage = Usage(
                             it.promptTokenCount().orElse(null)?.toLong(),
@@ -138,7 +144,7 @@ class GeminiProvider private constructor(
                 }
             }
         if (text.isNotEmpty()) content.add(0, ContentPart.Text(text.toString()))
-        emit(StreamEvent.Completed(ChatResponse(request.target, content, usage, finishReason)))
+        emit(StreamEvent.Completed(ChatResponse(request.target, content, usage, finishReason, providerMetadata = metadata.toMap())))
     }.flowOn(Dispatchers.IO)
 
     override suspend fun embed(request: EmbeddingRequest): EmbeddingResponse = withContext(Dispatchers.IO) {
@@ -224,8 +230,20 @@ class GeminiProvider private constructor(
 
     private fun ChatRequest.toConfig(): GenerateContentConfig {
         validateCaching(this@GeminiProvider)
+        validateInferenceSpeed(this@GeminiProvider)
         require(providerOptions.isEmpty()) { "Gemini providerOptions are not yet supported; use the typed request options" }
         val builder = GenerateContentConfig.builder()
+        options.inferenceSpeed?.let { speed ->
+            if (vertexAi) {
+                // Force shared serving so a provisioned reservation cannot mask the selected tier.
+                builder.httpOptions(HttpOptions.builder().headers(buildMap {
+                    put("X-Vertex-AI-LLM-Request-Type", "shared")
+                    if (speed == InferenceSpeed.FAST) put("X-Vertex-AI-LLM-Shared-Request-Type", "priority")
+                }).build())
+            } else {
+                builder.serviceTier(if (speed == InferenceSpeed.STANDARD) "standard" else "priority")
+            }
+        }
         caching?.cachedContent?.let { builder.cachedContent(it.id) }
         messages.filter { it.role == MessageRole.SYSTEM }
             .joinToString("\n\n") { it.text }
@@ -300,9 +318,16 @@ class GeminiProvider private constructor(
             if (request.responseFormat != ResponseFormat.Text && text.isNotBlank()) {
                 runCatching { JSON.parseToJsonElement(text) }.getOrNull()
             } else null,
-            responseId().orElse(null)?.let { mapOf("requestId" to it) }.orEmpty(),
+            responseId().orElse(null)?.let { mapOf("requestId" to it) }.orEmpty() + servingMetadata(),
             reasoning.takeIf { it.isNotEmpty() },
         )
+    }
+
+    private fun GenerateContentResponse.servingMetadata(): Map<String, String> = buildMap {
+        sdkHttpResponse().orElse(null)?.headers()?.orElse(null)
+            ?.entries?.firstOrNull { it.key.equals("x-gemini-service-tier", ignoreCase = true) }
+            ?.value?.let { put("serviceTier", it) }
+        usageMetadata().orElse(null)?.trafficType()?.orElse(null)?.let { put("trafficType", it.toString()) }
     }
 
     private fun com.google.genai.types.FunctionCall.toPolyglot(): ContentPart.ToolCall {
@@ -332,6 +357,8 @@ class GeminiProvider private constructor(
     companion object {
         val ID = ProviderId("gemini")
         val CAPABILITIES = setOf(
+            Capability.INFERENCE_SPEED_STANDARD,
+            Capability.INFERENCE_SPEED_FAST,
             Capability.PROMPT_CACHING,
             Capability.CACHED_CONTENT,
             Capability.CHAT,
