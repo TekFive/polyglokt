@@ -22,6 +22,8 @@ import com.anthropic.models.messages.ToolChoiceAny
 import com.anthropic.models.messages.ToolChoiceAuto
 import com.anthropic.models.messages.ToolChoiceNone
 import com.anthropic.models.messages.ToolResultBlockParam
+import com.anthropic.models.messages.WebSearchTool20250305
+import com.anthropic.models.messages.ToolUnion
 import com.anthropic.models.messages.ToolUseBlockParam
 import com.fasterxml.jackson.databind.JsonNode
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +45,8 @@ import kotlinx.serialization.json.longOrNull
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.UnsupportedCapabilityException
 import org.tekfive.polyglot.ChatProvider
+import org.tekfive.polyglot.WebSourceCollector
+import org.tekfive.polyglot.validateWebSearch
 import org.tekfive.polyglot.ChatRequest
 import org.tekfive.polyglot.ChatResponse
 import org.tekfive.polyglot.ContentPart
@@ -90,6 +94,7 @@ class AnthropicProvider private constructor(
 
     override fun stream(request: ChatRequest): Flow<StreamEvent> = flow {
         val accumulator = MessageAccumulator.create()
+        val clientToolBlocks = mutableSetOf<Long>()
         var speed: String? = null
         sdkCall { client.messages().createStreaming(request.toSdk()) }.use { response ->
             val iterator = response.stream().iterator()
@@ -107,6 +112,7 @@ class AnthropicProvider private constructor(
                 if (event.isContentBlockStart()) {
                     val block = event.asContentBlockStart()
                     if (block.contentBlock().isToolUse()) {
+                        clientToolBlocks += block.index()
                         val tool = block.contentBlock().asToolUse()
                         emit(StreamEvent.ToolCallDelta(block.index().toInt(), tool.id(), tool.name()))
                     }
@@ -116,7 +122,7 @@ class AnthropicProvider private constructor(
                     when {
                         delta.isText() -> emit(StreamEvent.TextDelta(delta.asText().text()))
                         delta.isThinking() -> emit(StreamEvent.ReasoningDelta(delta.asThinking().thinking()))
-                        delta.isInputJson() -> emit(
+                        delta.isInputJson() && block.index() in clientToolBlocks -> emit(
                             StreamEvent.ToolCallDelta(
                                 block.index().toInt(),
                                 argumentsDelta = delta.asInputJson().partialJson(),
@@ -138,6 +144,7 @@ class AnthropicProvider private constructor(
     private fun ChatRequest.toSdk(): MessageCreateParams {
         validateCaching(this@AnthropicProvider)
         validateInferenceSpeed(this@AnthropicProvider)
+        validateWebSearch(this@AnthropicProvider)
         val cacheControl = caching?.let { cache ->
             require(cache.ttl == null || cache.ttl in setOf(Duration.ofMinutes(5), Duration.ofHours(1))) { "Anthropic cache TTL must be 5 minutes or 1 hour" }
             CacheControlEphemeral.builder().apply {
@@ -229,6 +236,13 @@ class AnthropicProvider private constructor(
                     .build(),
             )
         }
+        webSearch?.let { search ->
+            builder.addTool(ToolUnion.ofWebSearchTool20250305(WebSearchTool20250305.builder().apply {
+                search.maxUses?.let { maxUses(it.toLong()) }
+                search.allowedDomains.forEach(::addAllowedDomain)
+                search.blockedDomains.forEach(::addBlockedDomain)
+            }.build()))
+        }
         toolChoice?.let {
             when (it) {
                 ToolChoice.Auto -> builder.toolChoice(ToolChoiceAuto.builder().build())
@@ -259,10 +273,22 @@ class AnthropicProvider private constructor(
     }
 
     private fun Message.toPolyglot(request: ChatRequest): ChatResponse {
+        val sources = WebSourceCollector()
         val content = buildList {
             content().forEach { block ->
                 when {
-                    block.isText() -> add(ContentPart.Text(block.asText().text()))
+                    block.isText() -> {
+                        val text = block.asText()
+                        add(ContentPart.Text(text.text()))
+                        text.citations().orElse(emptyList()).forEach { citation ->
+                            citation.webSearchResultLocation().ifPresent { sources.add(it.url(), it.title().orElse(null)) }
+                        }
+                    }
+                    block.isWebSearchToolResult() -> {
+                        block.asWebSearchToolResult().content().resultBlocks().orElse(emptyList()).forEach {
+                            sources.add(it.url(), it._title().asString().orElse(null))
+                        }
+                    }
                     block.isToolUse() -> {
                         val tool = block.asToolUse()
                         val input = tool._input().convert(JsonNode::class.java).toString()
@@ -291,6 +317,7 @@ class AnthropicProvider private constructor(
                 usage()._additionalProperties()["speed"]?.asString()?.orElse(null)?.let { put("inferenceSpeed", it) }
             },
             reasoning.takeIf { it.isNotEmpty() },
+            webSources = sources.toList(),
         )
     }
 
@@ -347,6 +374,7 @@ class AnthropicProvider private constructor(
             Capability.CACHE_TTL,
             Capability.CACHE_BREAKPOINTS,
             Capability.CHAT,
+            Capability.WEB_SEARCH,
             Capability.STREAMING,
             Capability.STREAMING_TOOL_CALLS,
             Capability.STRUCTURED_OUTPUT,

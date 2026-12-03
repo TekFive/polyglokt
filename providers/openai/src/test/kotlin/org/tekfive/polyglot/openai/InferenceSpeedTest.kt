@@ -33,7 +33,9 @@ data: [DONE]
                         else provider.complete(request(speed))
                     assertEquals("ok", result.text)
                     assertEquals("default", result.providerMetadata["serviceTier"])
-                    val sent = Json.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject
+                    val recorded = server.takeRequest()
+                    assertEquals("/v1/chat/completions", recorded.url.encodedPath)
+                    val sent = Json.parseToJsonElement(recorded.body!!.utf8()).jsonObject
                     assertEquals(wire, sent["service_tier"]?.jsonPrimitive?.content)
                     assertEquals("high", sent["reasoning_effort"]?.jsonPrimitive?.content)
                     assertEquals("test", sent["model"]?.jsonPrimitive?.content)

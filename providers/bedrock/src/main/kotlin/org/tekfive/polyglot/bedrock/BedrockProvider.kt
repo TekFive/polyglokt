@@ -45,6 +45,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.ChatProvider
+import org.tekfive.polyglot.validateWebSearch
 import org.tekfive.polyglot.ChatRequest
 import org.tekfive.polyglot.ChatResponse
 import org.tekfive.polyglot.ContentPart
@@ -154,6 +155,7 @@ class BedrockProvider private constructor(
     internal fun ChatRequest.toSdk(): ConverseRequest {
         validateCaching(this@BedrockProvider)
         validateInferenceSpeed(this@BedrockProvider)
+        validateWebSearch(this@BedrockProvider)
         val cachePoint = caching?.let { cache ->
             require(cache.ttl == null || cache.ttl in setOf(Duration.ofMinutes(5), Duration.ofHours(1))) { "Bedrock cache TTL must be 5 minutes or 1 hour" }
             CachePointBlock {

@@ -46,6 +46,7 @@ enum class Capability {
     INFERENCE_SPEED_FAST,
     /** The adapter can request ultrafast serving; model availability is provider-defined. */
     INFERENCE_SPEED_ULTRAFAST,
+    WEB_SEARCH,
 }
 
 enum class MessageRole {
@@ -171,6 +172,7 @@ data class GenerationOptions(
     }
 }
 
+@OptIn(ExperimentalVersionOverloading::class)
 data class ChatRequest(
     val target: ModelTarget,
     val messages: List<Message>,
@@ -181,6 +183,7 @@ data class ChatRequest(
     val responseFormat: ResponseFormat = ResponseFormat.Text,
     val providerOptions: JsonObject = JsonObject(emptyMap()),
     val caching: PromptCaching? = null,
+    @IntroducedAt("1.3.0") val webSearch: WebSearchOptions? = null,
 ) {
     init {
         require(messages.isNotEmpty()) { "Messages must not be empty" }
@@ -227,6 +230,7 @@ enum class FinishReason {
     UNKNOWN,
 }
 
+@OptIn(ExperimentalVersionOverloading::class)
 data class ChatResponse(
     val target: ModelTarget,
     val content: List<ContentPart>,
@@ -236,6 +240,7 @@ data class ChatResponse(
     val providerMetadata: Map<String, String> = emptyMap(),
     val reasoning: String? = null,
     val rateLimits: RateLimits? = null,
+    @IntroducedAt("1.3.0") val webSources: List<WebSource> = emptyList(),
 ) {
     val text: String
         get() = content.filterIsInstance<ContentPart.Text>().joinToString("") { it.text }

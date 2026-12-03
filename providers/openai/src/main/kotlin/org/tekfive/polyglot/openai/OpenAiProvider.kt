@@ -27,6 +27,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -41,6 +42,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.ChatProvider
+import org.tekfive.polyglot.validateWebSearch
 import org.tekfive.polyglot.ChatRequest
 import org.tekfive.polyglot.ChatResponse
 import org.tekfive.polyglot.ContentPart
@@ -96,10 +98,20 @@ class OpenAiProvider private constructor(
     override val capabilities = CAPABILITIES
 
     override suspend fun complete(request: ChatRequest): ChatResponse = withContext(Dispatchers.IO) {
-        sdkCall { client.chat().completions().create(request.toSdk()) }.toPolyglot(request)
+        request.validateWebSearch(this@OpenAiProvider)
+        if (request.webSearch != null) {
+            sdkCall { client.responses().create(request.toResponsesParams(this@OpenAiProvider)).toPolyglot(request) }
+        } else {
+            sdkCall { client.chat().completions().create(request.toSdk()) }.toPolyglot(request)
+        }
     }
 
     override fun stream(request: ChatRequest): Flow<StreamEvent> = flow {
+        request.validateWebSearch(this@OpenAiProvider)
+        if (request.webSearch != null) {
+            emitAll(streamResponses(client, request, request.toResponsesParams(this@OpenAiProvider)))
+            return@flow
+        }
         val text = StringBuilder()
         val toolCalls = linkedMapOf<Int, MutableToolCall>()
         var usage = Usage()
@@ -335,29 +347,6 @@ class OpenAiProvider private constructor(
     private fun parseArguments(value: String): JsonObject = runCatching { JSON.parseToJsonElement(value).jsonObject }
         .getOrElse { throw providerError(ProviderErrorKind.INVALID_RESPONSE, "Tool arguments were not a JSON object", it) }
 
-    private inline fun <T> sdkCall(block: () -> T): T = try {
-        block()
-    } catch (error: OpenAIException) {
-        throw error.toProviderException()
-    }
-
-    private fun OpenAIException.toProviderException(): ProviderException {
-        val serviceError = this as? OpenAIServiceException
-        val status = serviceError?.statusCode()
-        val kind = when (status) {
-            400, 422 -> ProviderErrorKind.INVALID_REQUEST
-            401 -> ProviderErrorKind.AUTHENTICATION
-            403 -> ProviderErrorKind.PERMISSION
-            404 -> ProviderErrorKind.NOT_FOUND
-            408 -> ProviderErrorKind.TIMEOUT
-            429 -> ProviderErrorKind.RATE_LIMIT
-            in 500..599 -> ProviderErrorKind.PROVIDER_UNAVAILABLE
-            null -> ProviderErrorKind.NETWORK
-            else -> ProviderErrorKind.UNKNOWN
-        }
-        return ProviderException(ID, kind, message ?: "OpenAI request failed", status, cause = this)
-    }
-
     private fun providerError(kind: ProviderErrorKind, message: String, cause: Throwable? = null) =
         ProviderException(ID, kind, message, cause = cause)
 
@@ -371,6 +360,7 @@ class OpenAiProvider private constructor(
             Capability.CACHE_TTL,
             Capability.CACHE_BREAKPOINTS,
             Capability.CHAT,
+            Capability.WEB_SEARCH,
             Capability.STREAMING,
             Capability.STREAMING_TOOL_CALLS,
             Capability.STRUCTURED_OUTPUT,
@@ -396,6 +386,29 @@ private fun String.toFinishReason() = when (this) {
     "tool_calls", "function_call" -> FinishReason.TOOL_CALLS
     "content_filter" -> FinishReason.CONTENT_FILTER
     else -> FinishReason.UNKNOWN
+}
+
+internal inline fun <T> sdkCall(block: () -> T): T = try {
+    block()
+} catch (error: OpenAIException) {
+    throw error.toProviderException()
+}
+
+internal fun OpenAIException.toProviderException(): ProviderException {
+    val serviceError = this as? OpenAIServiceException
+    val status = serviceError?.statusCode()
+    val kind = when (status) {
+        400, 422 -> ProviderErrorKind.INVALID_REQUEST
+        401 -> ProviderErrorKind.AUTHENTICATION
+        403 -> ProviderErrorKind.PERMISSION
+        404 -> ProviderErrorKind.NOT_FOUND
+        408 -> ProviderErrorKind.TIMEOUT
+        429 -> ProviderErrorKind.RATE_LIMIT
+        in 500..599 -> ProviderErrorKind.PROVIDER_UNAVAILABLE
+        null -> ProviderErrorKind.NETWORK
+        else -> ProviderErrorKind.UNKNOWN
+    }
+    return ProviderException(OpenAiProvider.ID, kind, message ?: "OpenAI request failed", status, cause = this)
 }
 
 private fun JsonElement.toAny(): Any? = when (this) {

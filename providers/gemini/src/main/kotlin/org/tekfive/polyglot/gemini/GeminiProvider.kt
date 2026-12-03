@@ -2,6 +2,7 @@ package org.tekfive.polyglot.gemini
 
 import com.google.genai.Client
 import com.google.genai.errors.ApiException
+import com.google.genai.types.AutomaticFunctionCallingConfig
 import com.google.genai.types.Blob
 import com.google.genai.types.Content
 import com.google.genai.types.ClientOptions
@@ -10,6 +11,7 @@ import com.google.genai.types.EmbedContentConfig
 import com.google.genai.types.FunctionCallingConfig
 import com.google.genai.types.FunctionDeclaration
 import com.google.genai.types.GenerateContentConfig
+import com.google.genai.types.GoogleSearch
 import com.google.genai.types.GenerateContentResponse
 import com.google.genai.types.Part
 import com.google.genai.types.ThinkingConfig
@@ -32,6 +34,8 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.ChatProvider
+import org.tekfive.polyglot.WebSourceCollector
+import org.tekfive.polyglot.validateWebSearch
 import org.tekfive.polyglot.ChatRequest
 import org.tekfive.polyglot.ChatResponse
 import org.tekfive.polyglot.ContentPart
@@ -107,6 +111,7 @@ class GeminiProvider internal constructor(
     }
 
     override fun stream(request: ChatRequest): Flow<StreamEvent> = flow {
+        val sources = WebSourceCollector()
         val content = mutableListOf<ContentPart>()
         val text = StringBuilder()
         var usage = Usage()
@@ -116,6 +121,7 @@ class GeminiProvider internal constructor(
         sdkCall { client.models.generateContentStream(request.target.model, request.toContents(), config) }
             .use { stream ->
                 for (chunk in stream) {
+                    chunk.collectWebSources(sources)
                     metadata.putAll(chunk.servingMetadata())
                     chunk.usageMetadata().orElse(null)?.let {
                         usage = Usage(
@@ -125,7 +131,9 @@ class GeminiProvider internal constructor(
                             cacheReadInputTokens = it.cachedContentTokenCount().orElse(null)?.toLong(),
                         )
                     }
-                    finishReason = chunk.finishReason().toString().toFinishReason()
+                    chunk.candidates().orElse(emptyList()).firstOrNull()?.finishReason()?.ifPresent {
+                        finishReason = it.toString().toFinishReason()
+                    }
                     chunk.parts().orEmpty().forEach { part ->
                         val delta = part.text().orElse(null)
                         if (delta != null) {
@@ -144,7 +152,9 @@ class GeminiProvider internal constructor(
                 }
             }
         if (text.isNotEmpty()) content.add(0, ContentPart.Text(text.toString()))
-        emit(StreamEvent.Completed(ChatResponse(request.target, content, usage, finishReason, providerMetadata = metadata.toMap())))
+        emit(StreamEvent.Completed(ChatResponse(
+            request.target, content, usage, finishReason, providerMetadata = metadata.toMap(), webSources = sources.toList(),
+        )))
     }.flowOn(Dispatchers.IO)
 
     override suspend fun embed(request: EmbeddingRequest): EmbeddingResponse = withContext(Dispatchers.IO) {
@@ -231,6 +241,7 @@ class GeminiProvider internal constructor(
     private fun ChatRequest.toConfig(): GenerateContentConfig {
         validateCaching(this@GeminiProvider)
         validateInferenceSpeed(this@GeminiProvider)
+        validateWebSearch(this@GeminiProvider)
         require(providerOptions.isEmpty()) { "Gemini providerOptions are not yet supported; use the typed request options" }
         val builder = GenerateContentConfig.builder()
         options.inferenceSpeed?.let { speed ->
@@ -269,6 +280,7 @@ class GeminiProvider internal constructor(
                 builder.responseJsonSchema(format.schema.toAnyMap())
             }
         }
+        val sdkTools = mutableListOf<Tool>()
         if (tools.isNotEmpty()) {
             val declarations = tools.map {
                 FunctionDeclaration.builder()
@@ -277,8 +289,21 @@ class GeminiProvider internal constructor(
                     .parametersJsonSchema(it.inputSchema.toAnyMap())
                     .build()
             }
-            builder.tools(Tool.builder().functionDeclarations(declarations).build())
+            sdkTools += Tool.builder().functionDeclarations(declarations).build()
         }
+        webSearch?.let { search ->
+            require(search.allowedDomains.isEmpty() && search.maxUses == null) {
+                "Gemini Google Search does not support allowedDomains or maxUses"
+            }
+            require(vertexAi || search.blockedDomains.isEmpty()) { "Gemini blockedDomains requires Vertex AI" }
+            // Function declarations are executed by the caller, while Google Search runs on the server.
+            builder.automaticFunctionCalling(AutomaticFunctionCallingConfig.builder().disable(true))
+            val googleSearch = GoogleSearch.builder().apply {
+                if (search.blockedDomains.isNotEmpty()) excludeDomains(search.blockedDomains)
+            }.build()
+            sdkTools += Tool.builder().googleSearch(googleSearch).build()
+        }
+        if (sdkTools.isNotEmpty()) builder.tools(sdkTools)
         toolChoice?.let { choice ->
             val functionConfig = FunctionCallingConfig.builder()
             when (choice) {
@@ -320,7 +345,16 @@ class GeminiProvider internal constructor(
             } else null,
             responseId().orElse(null)?.let { mapOf("requestId" to it) }.orEmpty() + servingMetadata(),
             reasoning.takeIf { it.isNotEmpty() },
+            webSources = WebSourceCollector().also { collectWebSources(it) }.toList(),
         )
+    }
+
+    private fun GenerateContentResponse.collectWebSources(sources: WebSourceCollector) {
+        candidates().orElse(emptyList()).forEach { candidate ->
+            candidate.groundingMetadata().flatMap { it.groundingChunks() }.orElse(emptyList()).forEach { chunk ->
+                chunk.web().ifPresent { sources.add(it.uri().orElse(null), it.title().orElse(null)) }
+            }
+        }
     }
 
     private fun GenerateContentResponse.servingMetadata(): Map<String, String> = buildMap {
@@ -362,6 +396,7 @@ class GeminiProvider internal constructor(
             Capability.PROMPT_CACHING,
             Capability.CACHED_CONTENT,
             Capability.CHAT,
+            Capability.WEB_SEARCH,
             Capability.STREAMING,
             Capability.STREAMING_TOOL_CALLS,
             Capability.STRUCTURED_OUTPUT,

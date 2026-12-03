@@ -37,14 +37,14 @@ repositories {
 }
 
 dependencies {
-    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.2.1")
-    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.2.1")
+    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.3.0")
+    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.3.0")
     // Add only what you use:
-    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.2.1")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.2.1")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.2.1")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.2.1")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.2.1")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.3.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.3.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.3.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.3.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.3.0")
 }
 ```
 
@@ -59,7 +59,7 @@ repositories {
 }
 
 dependencies {
-    val polyglotKtVersion = "v1.2.1" // release tag or commit hash
+    val polyglotKtVersion = "v1.3.0" // release tag or commit hash
     implementation("com.github.TekFive.polyglotkt:polyglotkt-core:$polyglotKtVersion")
     implementation("com.github.TekFive.polyglotkt:polyglotkt-grok:$polyglotKtVersion")
 }
@@ -155,6 +155,37 @@ val conversation = Conversation(
 
 println(conversation.say("What is the weather in Chicago?").text)
 ```
+
+### Native web search and sources
+
+Pass `webSearch = WebSearchOptions()` to a `ChatRequest` or `Conversation` to give the model access to provider-hosted search. The model decides whether to search. Read `ChatResponse.webSources` after completion or from the final `StreamEvent.Completed.response`.
+
+```kotlin
+val answer = client.complete(
+    ChatRequest(
+        target = ModelTarget(OpenAiProvider.ID, "gpt-4.1"),
+        messages = listOf(Message.user("What changed in the latest Kotlin release?")),
+        webSearch = WebSearchOptions(allowedDomains = listOf("kotlinlang.org")),
+    ),
+)
+println(answer.text)
+for (source in answer.webSources) println("${source.title ?: source.url} — ${source.url}")
+```
+
+Each `WebSource(url, title)` represents a URL the provider reported in its search results, grounding metadata, or citations. Sources appear in first-seen order, with duplicate URLs merged and the first nonblank title retained. The list is empty when the provider reports no URLs.
+
+| Adapter | Search interface | `maxUses` | `allowedDomains` | `blockedDomains` |
+| --- | --- | --- | --- | --- |
+| Anthropic | Messages server tool `web_search_20250305` | Tool uses | Yes | Yes |
+| Gemini | Google Search grounding | — | — | Vertex AI only (`excludeDomains`) |
+| OpenAI | Responses API `web_search` | Built-in tool calls (`max_tool_calls`) | Yes | — |
+| Grok | Chat Completions Live Search `search_parameters` | Maximum search **results** | Yes | Yes |
+
+Check `Capability.WEB_SEARCH` before selecting a provider. Bedrock and the default OpenAI-compatible adapter reject typed search. A compatible endpoint that implements xAI’s Live Search wire format can opt in by adding the capability. Search and custom-tool combinations depend on the target model and endpoint.
+
+xAI removed Live Search from its hosted API. The Grok mapping above works only with endpoints that still accept `search_parameters`. The current xAI API uses the `web_search` tool. [xAI SDK release notes](https://github.com/xai-org/xai-sdk-ts/releases/tag/v0.2.4)
+
+Supply at most one domain list, use nonblank domains, and set a positive limit. Unsupported options fail locally. Typed search conflicts with raw `providerOptions["web_search_options"]` and `providerOptions["search_parameters"]`. OpenAI uses Chat Completions when `webSearch` is null. With search enabled, OpenAI uses Responses for the full conversation, including function calls, tool results and structured output.
 
 ### JSON output
 

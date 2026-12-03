@@ -14,6 +14,7 @@ data class ToolExecutionResult(
     val isError: Boolean = false,
 )
 
+@OptIn(ExperimentalVersionOverloading::class)
 class Conversation(
     private val client: PolyglotClient,
     private val target: ModelTarget,
@@ -25,6 +26,7 @@ class Conversation(
     private val toolExecutor: ToolExecutor? = null,
     private val maxToolRounds: Int = 8,
     private val caching: PromptCaching? = null,
+    @IntroducedAt("1.3.0") private val webSearch: WebSearchOptions? = null,
 ) {
     private val mutex = Mutex()
     private val history = mutableListOf<Message>()
@@ -87,5 +89,6 @@ class Conversation(
         tools = tools,
         toolChoice = toolChoice,
         caching = caching,
+        webSearch = webSearch,
     )
 }

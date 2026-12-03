@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import org.tekfive.polyglot.AccessTokenProvider
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.ChatProvider
+import org.tekfive.polyglot.validateWebSearch
 import org.tekfive.polyglot.ChatRequest
 import org.tekfive.polyglot.ChatResponse
 import org.tekfive.polyglot.ProviderId
@@ -58,9 +59,15 @@ class GrokProvider(
     override val id = ID
     override val capabilities = CAPABILITIES
 
-    override suspend fun complete(request: ChatRequest): ChatResponse = delegate.complete(request)
+    override suspend fun complete(request: ChatRequest): ChatResponse {
+        request.validateWebSearch(this)
+        return delegate.complete(request)
+    }
 
-    override fun stream(request: ChatRequest): Flow<StreamEvent> = delegate.stream(request)
+    override fun stream(request: ChatRequest): Flow<StreamEvent> {
+        request.validateWebSearch(this)
+        return delegate.stream(request)
+    }
 
     companion object {
         val ID = ProviderId("grok")
@@ -73,6 +80,7 @@ class GrokProvider(
             Capability.PROMPT_CACHING,
             Capability.CACHE_KEY,
             Capability.CHAT,
+            Capability.WEB_SEARCH,
             Capability.STREAMING,
             Capability.STREAMING_TOOL_CALLS,
             Capability.STRUCTURED_OUTPUT,

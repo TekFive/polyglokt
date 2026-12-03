@@ -36,6 +36,8 @@ import okhttp3.Response
 import org.tekfive.polyglot.AccessTokenProvider
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.ChatProvider
+import org.tekfive.polyglot.WebSourceCollector
+import org.tekfive.polyglot.validateWebSearch
 import org.tekfive.polyglot.ChatRequest
 import org.tekfive.polyglot.ChatResponse
 import org.tekfive.polyglot.ContentPart
@@ -121,6 +123,7 @@ class OpenAiCompatibleProvider(
             val source = httpResponse.body.source()
             val text = StringBuilder()
             val reasoning = StringBuilder()
+            val sources = WebSourceCollector()
             var finishReason = FinishReason.UNKNOWN
             var usage = Usage()
             val metadata = mutableMapOf<String, String>()
@@ -138,6 +141,7 @@ class OpenAiCompatibleProvider(
                 event["service_tier"]?.jsonPrimitive?.contentOrNull?.let { metadata["serviceTier"] = it }
                 event["error"]?.let { throw providerError(ProviderErrorKind.UNKNOWN, it.toString()) }
                 event["usage"]?.takeUnless { it is JsonNull }?.jsonObject?.let { usage = parseUsage(it) }
+                event.collectWebSources(sources)
                 val choice = event["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: continue
                 finishReason = choice["finish_reason"]?.jsonPrimitive?.contentOrNull?.toFinishReason() ?: finishReason
                 val delta = choice["delta"]?.jsonObject ?: continue
@@ -175,6 +179,7 @@ class OpenAiCompatibleProvider(
                         finishReason,
                         reasoning = reasoning.toString().takeIf { it.isNotEmpty() },
                         rateLimits = httpResponse.toRateLimits(),
+                        webSources = sources.toList(),
                         providerMetadata = metadata.toMap(),
                     ),
                 ),
@@ -205,6 +210,7 @@ class OpenAiCompatibleProvider(
     private fun chatBody(request: ChatRequest, stream: Boolean): JsonObject {
         request.validateCaching(this)
         request.validateInferenceSpeed(this)
+        request.validateWebSearch(this)
         return buildJsonObject {
             request.options.inferenceSpeed?.let {
                 put("service_tier", when (it) {
@@ -212,6 +218,24 @@ class OpenAiCompatibleProvider(
                     InferenceSpeed.FAST -> "priority"
                     InferenceSpeed.ULTRAFAST -> "ultrafast"
                 })
+            }
+            request.webSearch?.let { search ->
+                putJsonObject("search_parameters") {
+                    put("mode", "auto")
+                    put("return_citations", true)
+                    search.maxUses?.let { put("max_search_results", it) }
+                    putJsonArray("sources") {
+                        add(buildJsonObject {
+                            put("type", "web")
+                            if (search.allowedDomains.isNotEmpty()) putJsonArray("allowed_websites") {
+                                search.allowedDomains.forEach { add(JsonPrimitive(it)) }
+                            }
+                            if (search.blockedDomains.isNotEmpty()) putJsonArray("excluded_websites") {
+                                search.blockedDomains.forEach { add(JsonPrimitive(it)) }
+                            }
+                        })
+                    }
+                }
             }
             put("model", request.target.model)
             put("stream", stream)
@@ -371,8 +395,33 @@ class OpenAiCompatibleProvider(
                 root["service_tier"]?.jsonPrimitive?.contentOrNull?.let { put("serviceTier", it) }
             },
             reasoning = message.reasoningText(),
+            webSources = WebSourceCollector().also { root.collectWebSources(it) }.toList(),
         )
     }
+
+    private fun JsonObject.collectWebSources(sources: WebSourceCollector) {
+        (get("citations") as? JsonArray)?.forEach { citation ->
+            when (citation) {
+                is JsonPrimitive -> if (citation.isString) sources.add(citation.content)
+                is JsonObject -> sources.add(citation.string("url"), citation.string("title"))
+                else -> Unit
+            }
+        }
+        (get("choices") as? JsonArray)?.forEach { choice ->
+            for (field in listOf("message", "delta")) {
+                val message = (choice as? JsonObject)?.get(field) as? JsonObject ?: continue
+                (message["annotations"] as? JsonArray)?.forEach { item ->
+                    val annotation = item as? JsonObject
+                    if (annotation?.string("type") == "url_citation") {
+                        val citation = annotation["url_citation"] as? JsonObject ?: annotation
+                        sources.add(citation.string("url"), citation.string("title"))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun JsonObject.string(key: String) = (get(key) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
     // vLLM uses reasoning; older servers and other compatible APIs use reasoning_content.
     private fun JsonObject.reasoningText(): String? =
