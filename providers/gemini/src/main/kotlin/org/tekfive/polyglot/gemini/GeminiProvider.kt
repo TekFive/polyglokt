@@ -15,6 +15,7 @@ import com.google.genai.types.FunctionResponse
 import com.google.genai.types.GenerateContentConfig
 import com.google.genai.types.GoogleSearch
 import com.google.genai.types.GenerateContentResponse
+import com.google.genai.types.ListModelsConfig
 import com.google.genai.types.Part
 import com.google.genai.types.ThinkingConfig
 import com.google.genai.types.Tool
@@ -48,9 +49,11 @@ import org.tekfive.polyglot.EmbeddingRequest
 import org.tekfive.polyglot.EmbeddingResponse
 import org.tekfive.polyglot.FinishReason
 import org.tekfive.polyglot.MessageRole
+import org.tekfive.polyglot.ModelCatalogProvider
 import org.tekfive.polyglot.ProviderErrorKind
 import org.tekfive.polyglot.ProviderException
 import org.tekfive.polyglot.ProviderId
+import org.tekfive.polyglot.ProviderModelInfo
 import org.tekfive.polyglot.ReasoningEffort
 import org.tekfive.polyglot.ResponseFormat
 import org.tekfive.polyglot.StreamEvent
@@ -89,7 +92,7 @@ class GeminiConfig(
 class GeminiProvider internal constructor(
     private val client: Client,
     private val vertexAi: Boolean,
-) : ChatProvider, EmbeddingProvider, CachedContentProvider, AutoCloseable {
+) : ChatProvider, EmbeddingProvider, CachedContentProvider, ModelCatalogProvider, AutoCloseable {
     constructor(config: GeminiConfig) : this(
         Client.builder()
             .vertexAI(config.vertexAi)
@@ -195,6 +198,30 @@ class GeminiProvider internal constructor(
                 embedding.values().orElse(emptyList()).toFloatArray()
             },
         )
+    }
+
+    override suspend fun listModels(): List<ProviderModelInfo> = withContext(Dispatchers.IO) {
+        sdkCall {
+            client.models.list(ListModelsConfig.builder().build()).mapNotNull { model ->
+                val rawName = model.name().orElse(null)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val modelId = rawName.removePrefix("models/")
+                val defaultParams = buildMap<String, JsonElement> {
+                    model.temperature().orElse(null)?.let { put("temperature", JsonPrimitive(it)) }
+                    model.topP().orElse(null)?.let { put("top_p", JsonPrimitive(it)) }
+                    model.topK().orElse(null)?.let { put("top_k", JsonPrimitive(it)) }
+                }
+                ProviderModelInfo(
+                    id = modelId,
+                    canonicalSlug = rawName,
+                    name = model.displayName().orElse(null)?.takeIf { it.isNotBlank() },
+                    description = model.description().orElse(null)?.takeIf { it.isNotBlank() },
+                    contextLength = model.inputTokenLimit().orElse(null),
+                    maxOutputTokens = model.outputTokenLimit().orElse(null),
+                    defaultParameters = defaultParams,
+                    supportsReasoning = model.thinking().orElse(null),
+                )
+            }
+        }
     }
 
     override suspend fun createCachedContent(request: CreateCachedContentRequest): CachedContentHandle = withContext(Dispatchers.IO) {
@@ -562,6 +589,7 @@ class GeminiProvider internal constructor(
             Capability.DOCUMENT_INPUT,
             Capability.AUDIO_INPUT,
             Capability.EMBEDDINGS,
+            Capability.MODEL_CATALOG,
         )
         private val JSON = Json { ignoreUnknownKeys = true }
         private const val SERVER_TOOL_CALL_TYPE = "toolCall"

@@ -22,4 +22,5 @@ include(
     ":providers:bedrock",
     ":providers:grok",
     ":providers:openai-compatible",
+    ":providers:openrouter",
 )

@@ -52,9 +52,11 @@ import org.tekfive.polyglot.ChatResponse
 import org.tekfive.polyglot.ContentPart
 import org.tekfive.polyglot.FinishReason
 import org.tekfive.polyglot.MessageRole
+import org.tekfive.polyglot.ModelCatalogProvider
 import org.tekfive.polyglot.ProviderErrorKind
 import org.tekfive.polyglot.ProviderException
 import org.tekfive.polyglot.ProviderId
+import org.tekfive.polyglot.ProviderModelInfo
 import org.tekfive.polyglot.ReasoningEffort
 import org.tekfive.polyglot.ResponseFormat
 import org.tekfive.polyglot.StreamEvent
@@ -82,7 +84,7 @@ class AnthropicConfig(
 
 class AnthropicProvider private constructor(
     private val client: AnthropicClient,
-) : ChatProvider, AutoCloseable {
+) : ChatProvider, ModelCatalogProvider, AutoCloseable {
     constructor(config: AnthropicConfig) : this(createClient(config))
 
     override val id = ID
@@ -137,6 +139,32 @@ class AnthropicProvider private constructor(
             providerMetadata = result.providerMetadata + speed?.let { mapOf("inferenceSpeed" to it) }.orEmpty(),
         )))
     }.flowOn(Dispatchers.IO)
+
+    override suspend fun listModels(): List<ProviderModelInfo> = withContext(Dispatchers.IO) {
+        sdkCall {
+            val result = mutableListOf<ProviderModelInfo>()
+            var page = client.models().list()
+            while (true) {
+                page.data().forEach { model ->
+                    val caps = model.capabilities().orElse(null)
+                    result += ProviderModelInfo(
+                        id = model.id(),
+                        name = model._displayName().asKnown().orElse(null)?.takeIf { it.isNotBlank() },
+                        createdAt = model._createdAt().asKnown().orElse(null)?.toEpochSecond(),
+                        contextLength = model.maxInputTokens().orElse(null)?.toInt(),
+                        maxOutputTokens = model.maxTokens().orElse(null)?.toInt(),
+                        supportsVision = caps?._imageInput()?.asKnown()?.orElse(null)?.supported(),
+                        supportsDocuments = caps?._pdfInput()?.asKnown()?.orElse(null)?.supported(),
+                        supportsStructuredOutput = caps?._structuredOutputs()?.asKnown()?.orElse(null)?.supported(),
+                        supportsReasoning = caps?._thinking()?.asKnown()?.orElse(null)?.supported(),
+                    )
+                }
+                if (!page.hasMore().orElse(false) || !page.hasNextPage()) break
+                page = page.nextPage()
+            }
+            result
+        }
+    }
 
     override fun close() = client.close()
 
@@ -382,6 +410,7 @@ class AnthropicProvider private constructor(
             Capability.STRUCTURED_OUTPUT,
             Capability.TOOLS,
             Capability.REASONING,
+            Capability.MODEL_CATALOG,
         )
         private val JSON = Json { ignoreUnknownKeys = true }
     }

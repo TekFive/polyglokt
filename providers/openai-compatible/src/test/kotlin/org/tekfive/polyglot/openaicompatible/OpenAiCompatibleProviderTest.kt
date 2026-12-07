@@ -15,10 +15,12 @@ import org.junit.jupiter.params.provider.MethodSource
 import org.junit.jupiter.params.provider.ValueSource
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.ChatRequest
+import org.tekfive.polyglot.ContentPart
 import org.tekfive.polyglot.EmbeddingRequest
 import org.tekfive.polyglot.FinishReason
 import org.tekfive.polyglot.GenerationOptions
 import org.tekfive.polyglot.Message
+import org.tekfive.polyglot.MessageRole
 import org.tekfive.polyglot.ModelTarget
 import org.tekfive.polyglot.PolyglotClient
 import org.tekfive.polyglot.PromptCaching
@@ -30,12 +32,15 @@ import org.tekfive.polyglot.ReasoningEffort
 import org.tekfive.polyglot.ResponseFormat
 import org.tekfive.polyglot.StreamEvent
 import org.tekfive.polyglot.ToolDefinition
+import okhttp3.OkHttpClient
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class OpenAiCompatibleProviderTest {
@@ -273,6 +278,158 @@ data: [DONE]
         val result = provider.complete(ChatRequest(ModelTarget(providerId, "model"), listOf(Message.user("hi"))))
         assertEquals(null, result.usage.cacheReadInputTokens)
         assertEquals(12, result.usage.totalTokens)
+    }
+
+    @Test
+    fun `omits content for assistant tool-call messages with no text`() = runTest {
+        server.enqueue(
+            MockResponse.Builder().code(200).body(
+                """{"id":"req-1","model":"resolved-model","choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}""",
+            ).build(),
+        )
+        val response = provider.complete(
+            ChatRequest(
+                ModelTarget(providerId, "test-model"),
+                listOf(
+                    Message.user("check weather"),
+                    Message(
+                        MessageRole.ASSISTANT,
+                        listOf(ContentPart.ToolCall("call-1", "weather", JsonObject(emptyMap()))),
+                    ),
+                    Message(
+                        MessageRole.TOOL,
+                        listOf(ContentPart.ToolResult("call-1", "weather", JsonPrimitive("sunny"))),
+                    ),
+                ),
+            ),
+        )
+
+        val payload = Json.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject
+        val assistantMessage = payload["messages"]!!.jsonArray[1].jsonObject
+        assertFalse("content" in assistantMessage)
+        assertEquals("call-1", assistantMessage["tool_calls"]!!.jsonArray[0].jsonObject["id"]!!.jsonPrimitive.content)
+        assertEquals("resolved-model", response.providerMetadata["reportedModel"])
+    }
+
+    @Test
+    fun `treats blank tool call arguments as empty JSON object in complete and stream`() = runTest {
+        server.enqueue(
+            MockResponse.Builder().code(200).body(
+                """{"id":"req-1","model":"m-1","choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"ping","arguments":""}}]},"finish_reason":"tool_calls"}]}""",
+            ).build(),
+        )
+        val complete = provider.complete(ChatRequest(ModelTarget(providerId, "m-1"), listOf(Message.user("ping"))))
+        assertEquals(JsonObject(emptyMap()), complete.toolCalls.single().arguments)
+
+        server.enqueue(
+            MockResponse.Builder().setHeader("Content-Type", "text/event-stream").body(
+                """data: {"id":"req-2","model":"m-2","choices":[{"delta":{"tool_calls":[{"index":0,"id":"c2","type":"function","function":{"name":"ping","arguments":""}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+""",
+            ).build(),
+        )
+        val events = provider.stream(ChatRequest(ModelTarget(providerId, "m-2"), listOf(Message.user("ping")))).toList()
+        val streamed = assertIs<StreamEvent.Completed>(events.last()).response
+        assertEquals(JsonObject(emptyMap()), streamed.toolCalls.single().arguments)
+        assertEquals("m-2", streamed.providerMetadata["reportedModel"])
+    }
+
+    @Test
+    fun `parses cache_write_tokens into cacheWriteInputTokens`() = runTest {
+        server.enqueue(
+            MockResponse.Builder().code(200).body(
+                """{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":50,"cache_write_tokens":120}}}""",
+            ).build(),
+        )
+        val result = provider.complete(ChatRequest(ModelTarget(providerId, "m"), listOf(Message.user("hi"))))
+        assertEquals(50, result.usage.cacheReadInputTokens)
+        assertEquals(120, result.usage.cacheWriteInputTokens)
+    }
+
+    @Test
+    fun `maps HTTP 402, HTTP 200 error payloads, and SSE error codes with metadata diagnostics`() = runTest {
+        server.enqueue(
+            MockResponse.Builder().code(402).body(
+                """{"error":{"code":402,"message":"Insufficient credits","metadata":{"provider_name":"OpenRouter","raw":"Balance is zero"}}}""",
+            ).build(),
+        )
+        val creditError = assertFailsWith<ProviderException> {
+            provider.complete(ChatRequest(ModelTarget(providerId, "m"), listOf(Message.user("hi"))))
+        }
+        assertEquals(ProviderErrorKind.PERMISSION, creditError.kind)
+        assertEquals(402, creditError.statusCode)
+        assertFalse(creditError.retryable)
+        assertTrue(creditError.message!!.contains("OpenRouter"))
+        assertTrue(creditError.message!!.contains("Balance is zero"))
+
+        server.enqueue(
+            MockResponse.Builder().code(200).body(
+                """{"error":{"code":502,"message":"Provider returned error","metadata":{"provider_name":"DeepInfra","raw":"upstream 502"}}}""",
+            ).build(),
+        )
+        val body200Error = assertFailsWith<ProviderException> {
+            provider.complete(ChatRequest(ModelTarget(providerId, "m"), listOf(Message.user("hi"))))
+        }
+        assertEquals(ProviderErrorKind.PROVIDER_UNAVAILABLE, body200Error.kind)
+        assertEquals(502, body200Error.statusCode)
+        assertTrue(body200Error.retryable)
+        assertTrue(body200Error.message!!.contains("DeepInfra"))
+        assertTrue(body200Error.message!!.contains("upstream 502"))
+
+        server.enqueue(
+            MockResponse.Builder().setHeader("Content-Type", "text/event-stream").body(
+                """data: {"error":{"code":"rate_limit_exceeded","message":"Too many requests","metadata":{"provider_name":"Together"}}}
+
+""",
+            ).build(),
+        )
+        val sseError = assertFailsWith<ProviderException> {
+            provider.stream(ChatRequest(ModelTarget(providerId, "m"), listOf(Message.user("hi")))).toList()
+        }
+        assertEquals(ProviderErrorKind.RATE_LIMIT, sseError.kind)
+        assertTrue(sseError.retryable)
+        assertTrue(sseError.message!!.contains("Together"))
+    }
+
+    @Test
+    fun `close shuts down only internally created OkHttpClient`() = runTest {
+        val externalClient = OkHttpClient()
+        try {
+            val externalProvider = OpenAiCompatibleProvider(providerId, "secret", server.url("/").toString(), client = externalClient)
+            externalProvider.close()
+            assertFalse(externalClient.dispatcher.executorService.isShutdown)
+
+            val internalProvider = OpenAiCompatibleProvider(providerId, "secret", server.url("/").toString())
+            internalProvider.close()
+        } finally {
+            externalClient.dispatcher.executorService.shutdown()
+            externalClient.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun `lists models from OpenAI-compatible endpoint`() = runTest {
+        server.enqueue(
+            MockResponse.Builder().code(200).body(
+                """{"object":"list","data":[{"id":"llama-3.3-70b","object":"model","created":1700000000,"owned_by":"meta","context_length":131072}]}""",
+            ).build(),
+        )
+        val models = PolyglotClient(listOf(provider)).listModels(providerId)
+        assertEquals(1, models.size)
+        val model = models.single()
+        assertEquals("llama-3.3-70b", model.id)
+        assertEquals(1700000000L, model.createdAt)
+        assertEquals("meta", model.ownedBy)
+        assertEquals(131072, model.contextLength)
+        assertNull(model.pricing)
+        val recorded = server.takeRequest()
+        assertEquals("GET", recorded.method)
+        assertEquals("/v1/models", recorded.url.encodedPath)
+        assertEquals("Bearer secret", recorded.headers["Authorization"])
     }
 
     companion object {

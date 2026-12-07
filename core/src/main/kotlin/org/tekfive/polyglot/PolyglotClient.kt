@@ -90,6 +90,15 @@ class PolyglotClient(
 
     fun provider(id: ProviderId): ModelProvider = providerById[id] ?: throw ProviderNotRegisteredException(id)
 
+    suspend fun listModels(providerId: ProviderId): List<ProviderModelInfo> {
+        val provider = provider(providerId) as? ModelCatalogProvider
+            ?: throw UnsupportedCapabilityException(providerId, Capability.MODEL_CATALOG)
+        if (Capability.MODEL_CATALOG !in provider.capabilities) {
+            throw UnsupportedCapabilityException(providerId, Capability.MODEL_CATALOG)
+        }
+        return provider.listModels()
+    }
+
     suspend fun createCachedContent(request: CreateCachedContentRequest): CachedContentHandle =
         cacheProvider(request.target.provider).createCachedContent(request)
 

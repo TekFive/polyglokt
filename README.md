@@ -14,6 +14,7 @@ The project is split into small Gradle modules. Add `polyglotkt-core` plus only 
 | `polyglotkt-gemini` | Official Google Gen AI Java SDK | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `polyglotkt-bedrock` | Official AWS SDK for Kotlin | ✓ | ✓ | ✓ | — | — |
 | `polyglotkt-grok` | xAI preset over the OpenAI-compatible API | ✓ | ✓ | ✓ | ✓ | — |
+| `polyglotkt-openrouter` | First-class OpenRouter adapter (routing, PDF, web search, catalog) | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `polyglotkt-openai-compatible` | OkHttp Chat Completions adapter | ✓ | ✓ | ✓ | ✓ | ✓ |
 
 Bedrock deliberately advertises only the portable Converse features currently implemented. Capabilities are checked before a request is sent, so unsupported behavior fails locally and predictably.
@@ -37,14 +38,15 @@ repositories {
 }
 
 dependencies {
-    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.3.2")
-    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.3.2")
+    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.4.0")
+    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.4.0")
     // Add only what you use:
-    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.3.2")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.3.2")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.3.2")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.3.2")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.3.2")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.4.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.4.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.4.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.4.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-openrouter:1.4.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.4.0")
 }
 ```
 
@@ -59,9 +61,9 @@ repositories {
 }
 
 dependencies {
-    val polyglotKtVersion = "v1.3.2" // release tag or commit hash
+    val polyglotKtVersion = "v1.4.0" // release tag or commit hash
     implementation("com.github.TekFive.polyglotkt:polyglotkt-core:$polyglotKtVersion")
-    implementation("com.github.TekFive.polyglotkt:polyglotkt-grok:$polyglotKtVersion")
+    implementation("com.github.TekFive.polyglotkt:polyglotkt-openrouter:$polyglotKtVersion")
 }
 ```
 
@@ -180,6 +182,7 @@ Each `WebSource(url, title)` represents a URL the provider reported in its searc
 | Gemini | Google Search grounding | — | — | Vertex AI only (`excludeDomains`) |
 | OpenAI | Responses API `web_search` | Built-in tool calls (`max_tool_calls`) | Yes | — |
 | Grok | Chat Completions Live Search `search_parameters` | Maximum search **results** | Yes | Yes |
+| OpenRouter | `web` plugin (`plugins: [{"id": "web", ...}]`) | Maximum search **results** (`max_results`) | Yes | Yes |
 
 Check `Capability.WEB_SEARCH` before selecting a provider. Bedrock and the default OpenAI-compatible adapter reject typed search. A compatible endpoint that implements xAI’s Live Search wire format can opt in by adding the capability. Search and custom-tool combinations depend on the target model and endpoint.
 
@@ -386,6 +389,43 @@ from their separate uncached/read/write fields. OpenAI, Grok, compatible APIs, a
 Gemini use the provider's total input field; unreported cache-write counts remain null.
 This corrects the previous Anthropic/Bedrock input totals for cached requests.
 
+### OpenRouter
+
+`polyglotkt-openrouter` provides a dedicated adapter for OpenRouter (`OpenRouterProvider.ID = ProviderId("openrouter")`) with typed routing policies, PDF parsing (`ContentPart.Document`), multi-turn `reasoning_details` preservation, web search citations, embeddings, and the full `/api/v1/models` pricing & metadata catalog:
+
+```kotlin
+import org.tekfive.polyglot.*
+import org.tekfive.polyglot.openrouter.*
+
+val openRouter = OpenRouterProvider(
+    OpenRouterConfig(
+        apiKey = System.getenv("OPENROUTER_API_KEY"),
+        appUrl = "https://example.com",
+        appName = "My App",
+        routing = OpenRouterRouting(
+            dataCollection = OpenRouterDataCollection.DENY,
+            zdr = true,
+            sort = OpenRouterProviderSort.LATENCY,
+        ),
+    ),
+)
+```
+
+When `routing.zdr == true` or `routing.dataCollection == OpenRouterDataCollection.DENY` and a request contains a `ContentPart.Document`, `pdfEngine` automatically defaults to `OpenRouterPdfEngine.NATIVE` unless explicitly overridden. When a request uses tools, structured output, or reasoning effort and `requireParameters` is not explicitly set, `require_parameters = true` is auto-injected. Returned `upstreamProvider`, `costUsd`, and `reportedModel` are exposed in `ChatResponse.providerMetadata`.
+
+### Model catalog and pricing metadata
+
+Providers that implement `ModelCatalogProvider` advertise `Capability.MODEL_CATALOG` and expose available models via `PolyglotClient.listModels(providerId)`:
+
+```kotlin
+val models = client.listModels(OpenRouterProvider.ID)
+for (model in models) {
+    println("${model.id}: ctx=${model.contextLength}, prompt/1M=${model.pricing?.promptPerMillion}")
+}
+```
+
+`ProviderModelInfo` captures OpenRouter's full catalog (`canonicalSlug`, `contextLength`, `maxOutputTokens`, `architecture`, `pricing`, `topProvider`, `supportedParameters`, `defaultParameters`, `perRequestLimits`, `huggingFaceId`, `expirationDate`, capability flags, and `rawMetadata`). OpenAI, Anthropic, Gemini, Grok, and OpenAI-compatible providers also implement `ModelCatalogProvider`, leaving unsupported fields `null` or empty. Bedrock uses only `bedrockruntime` and does not advertise `Capability.MODEL_CATALOG`.
+
 ### OpenAI-compatible services
 
 Grok has a dedicated preset with xAI's endpoint, capabilities, and optional conversation-affinity header:
@@ -409,7 +449,7 @@ val deepSeek = OpenAiCompatibleProvider(
 )
 ```
 
-The same adapter can target DeepSeek, Groq, OpenRouter, Together, Fireworks, Perplexity, or a local vLLM server. Override `capabilities` when an endpoint implements only a subset of the OpenAI format.
+The same adapter can target DeepSeek, Groq, Together, Fireworks, Perplexity, or a local vLLM server (for OpenRouter, prefer the dedicated `polyglotkt-openrouter` module). Override `capabilities` when an endpoint implements only a subset of the OpenAI format.
 
 For models that accept `xhigh`, use `GenerationOptions(reasoningEffort = ReasoningEffort.XHIGH)`. The OpenAI-compatible adapter sends this as `reasoning_effort: "xhigh"`. Supported effort levels depend on the target model; configure the adapter with `capabilities = OpenAiCompatibleProvider.DEFAULT_CAPABILITIES + Capability.REASONING` when the endpoint supports reasoning options.
 

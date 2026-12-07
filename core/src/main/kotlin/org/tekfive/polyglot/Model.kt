@@ -47,6 +47,8 @@ enum class Capability {
     /** The adapter can request ultrafast serving; model availability is provider-defined. */
     INFERENCE_SPEED_ULTRAFAST,
     WEB_SEARCH,
+    /** Lists available models and provider-reported metadata via [ModelCatalogProvider]. */
+    MODEL_CATALOG,
 }
 
 enum class MessageRole {

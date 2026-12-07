@@ -7,7 +7,9 @@ import org.tekfive.polyglot.ChatProvider
 import org.tekfive.polyglot.validateWebSearch
 import org.tekfive.polyglot.ChatRequest
 import org.tekfive.polyglot.ChatResponse
+import org.tekfive.polyglot.ModelCatalogProvider
 import org.tekfive.polyglot.ProviderId
+import org.tekfive.polyglot.ProviderModelInfo
 import org.tekfive.polyglot.StreamEvent
 import org.tekfive.polyglot.openaicompatible.OpenAiCompatibleProvider
 
@@ -43,7 +45,7 @@ class GrokConfig(
  */
 class GrokProvider(
     config: GrokConfig,
-) : ChatProvider {
+) : ChatProvider, ModelCatalogProvider, AutoCloseable {
     private val delegate = OpenAiCompatibleProvider(
         id = ID,
         tokenProvider = config.tokenProvider,
@@ -69,6 +71,10 @@ class GrokProvider(
         return delegate.stream(request)
     }
 
+    override suspend fun listModels(): List<ProviderModelInfo> = delegate.listModels()
+
+    override fun close() = delegate.close()
+
     companion object {
         val ID = ProviderId("grok")
         const val BASE_URL = "https://api.x.ai/v1"
@@ -88,6 +94,7 @@ class GrokProvider(
             Capability.TOOLS,
             Capability.REASONING,
             Capability.IMAGE_INPUT,
+            Capability.MODEL_CATALOG,
         )
     }
 }

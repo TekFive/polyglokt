@@ -9,6 +9,7 @@ import org.tekfive.polyglot.ChatRequest
 import org.tekfive.polyglot.GenerationOptions
 import org.tekfive.polyglot.Message
 import org.tekfive.polyglot.ModelTarget
+import org.tekfive.polyglot.PolyglotClient
 import org.tekfive.polyglot.PromptCaching
 import org.tekfive.polyglot.ReasoningEffort
 import kotlin.test.AfterTest
@@ -17,6 +18,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class GrokProviderTest {
@@ -91,9 +93,31 @@ class GrokProviderTest {
     }
 
     @Test
+    fun `lists models via Grok OpenAI-compatible models endpoint`() = runTest {
+        server.enqueue(
+            MockResponse.Builder().code(200).body(
+                """{"object":"list","data":[{"id":"grok-4","object":"model","created":1750000000,"owned_by":"xai"}]}""",
+            ).build(),
+        )
+        val provider = GrokProvider(GrokConfig("xai-secret", server.url("/").toString()))
+        val models = provider.use { PolyglotClient(listOf(it)).listModels(GrokProvider.ID) }
+
+        assertEquals(1, models.size)
+        val model = models.single()
+        assertEquals("grok-4", model.id)
+        assertEquals(1750000000L, model.createdAt)
+        assertEquals("xai", model.ownedBy)
+        assertNull(model.pricing)
+        val recorded = server.takeRequest()
+        assertEquals("GET", recorded.method)
+        assertEquals("/v1/models", recorded.url.encodedPath)
+    }
+
+    @Test
     fun `advertises only supported portable capabilities and redacts secrets`() {
         assertTrue(Capability.REASONING in GrokProvider.CAPABILITIES)
         assertTrue(Capability.IMAGE_INPUT in GrokProvider.CAPABILITIES)
+        assertTrue(Capability.MODEL_CATALOG in GrokProvider.CAPABILITIES)
         assertFalse(Capability.EMBEDDINGS in GrokProvider.CAPABILITIES)
         assertFalse(Capability.AUDIO_INPUT in GrokProvider.CAPABILITIES)
 

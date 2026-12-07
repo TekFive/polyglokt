@@ -51,9 +51,11 @@ import org.tekfive.polyglot.EmbeddingRequest
 import org.tekfive.polyglot.EmbeddingResponse
 import org.tekfive.polyglot.FinishReason
 import org.tekfive.polyglot.MessageRole
+import org.tekfive.polyglot.ModelCatalogProvider
 import org.tekfive.polyglot.ProviderErrorKind
 import org.tekfive.polyglot.ProviderException
 import org.tekfive.polyglot.ProviderId
+import org.tekfive.polyglot.ProviderModelInfo
 import org.tekfive.polyglot.ReasoningEffort
 import org.tekfive.polyglot.ResponseFormat
 import org.tekfive.polyglot.StreamEvent
@@ -81,7 +83,7 @@ class OpenAiConfig(
 
 class OpenAiProvider private constructor(
     private val client: OpenAIClient,
-) : ChatProvider, EmbeddingProvider, AutoCloseable {
+) : ChatProvider, EmbeddingProvider, ModelCatalogProvider, AutoCloseable {
     constructor(config: OpenAiConfig) : this(
         OpenAIOkHttpClient.builder()
             .apiKey(config.apiKey)
@@ -175,6 +177,19 @@ class OpenAiProvider private constructor(
             response.data().sortedBy { it.index() }.map { it.embedding().toFloatArray() },
             Usage(inputTokens = response.usage().promptTokens()),
         )
+    }
+
+    override suspend fun listModels(): List<ProviderModelInfo> = withContext(Dispatchers.IO) {
+        sdkCall {
+            client.models().list().autoPager().map { model ->
+                ProviderModelInfo(
+                    id = model.id(),
+                    createdAt = model._created().asKnown().orElse(null),
+                    expirationDate = model.shutdownDate().orElse(null)?.toString(),
+                    ownedBy = model._ownedBy().asKnown().orElse(null)?.takeIf { it.isNotBlank() },
+                )
+            }
+        }
     }
 
     override fun close() = client.close()
@@ -368,6 +383,7 @@ class OpenAiProvider private constructor(
             Capability.TOOLS,
             Capability.REASONING,
             Capability.EMBEDDINGS,
+            Capability.MODEL_CATALOG,
         )
         private val JSON = Json { ignoreUnknownKeys = true }
     }
