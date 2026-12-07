@@ -8,8 +8,10 @@ import com.google.genai.types.Content
 import com.google.genai.types.ClientOptions
 import com.google.genai.types.HttpOptions
 import com.google.genai.types.EmbedContentConfig
+import com.google.genai.types.FunctionCall
 import com.google.genai.types.FunctionCallingConfig
 import com.google.genai.types.FunctionDeclaration
+import com.google.genai.types.FunctionResponse
 import com.google.genai.types.GenerateContentConfig
 import com.google.genai.types.GoogleSearch
 import com.google.genai.types.GenerateContentResponse
@@ -144,7 +146,7 @@ class GeminiProvider internal constructor(
                             }
                         }
                         part.functionCall().orElse(null)?.let { call ->
-                            val toolCall = call.toPolyglot()
+                            val toolCall = call.toPolyglot(part.thoughtSignatureBase64())
                             content += toolCall
                             emit(StreamEvent.ToolCallDelta(content.size - 1, toolCall.id, toolCall.name, toolCall.arguments.toString()))
                         }
@@ -213,22 +215,71 @@ class GeminiProvider internal constructor(
 
     override fun close() = client.close()
 
-    private fun ChatRequest.toContents(): List<Content> = messages
-        .filter { it.role != MessageRole.SYSTEM }
-        .map { message ->
-            Content.builder()
-                .role(if (message.role == MessageRole.ASSISTANT) "model" else "user")
+    private fun ChatRequest.toContents(): List<Content> {
+        val contents = mutableListOf<Content>()
+        var pendingToolParts: MutableList<Part>? = null
+
+        fun flushToolParts() {
+            val parts = pendingToolParts
+            if (parts != null) {
+                contents += Content.builder().role("user").parts(parts).build()
+                pendingToolParts = null
+            }
+        }
+
+        for (message in messages) {
+            if (message.role == MessageRole.SYSTEM) {
+                continue
+            }
+            if (message.role == MessageRole.TOOL) {
+                var parts = pendingToolParts
+                if (parts == null) {
+                    parts = mutableListOf()
+                    pendingToolParts = parts
+                }
+                for (part in message.content) {
+                    parts += part.toPart()
+                }
+                continue
+            }
+            flushToolParts()
+            val role = if (message.role == MessageRole.ASSISTANT) "model" else "user"
+            contents += Content.builder()
+                .role(role)
                 .parts(message.content.map { it.toPart() })
                 .build()
         }
+        flushToolParts()
+        return contents
+    }
 
     private fun ContentPart.toPart(): Part = when (this) {
         is ContentPart.Text -> Part.fromText(text)
         is ContentPart.Image -> source.toPart()
         is ContentPart.Document -> source.toPart()
         is ContentPart.Audio -> source.toPart()
-        is ContentPart.ToolCall -> Part.fromFunctionCall(name, arguments.toAnyMap())
-        is ContentPart.ToolResult -> Part.fromFunctionResponse(name, result.toAnyMap())
+        is ContentPart.ToolCall -> {
+            val callBuilder = FunctionCall.builder()
+                .name(name)
+                .args(arguments.toAnyMap())
+            if (id.isNotBlank()) {
+                callBuilder.id(id)
+            }
+            val partBuilder = Part.builder().functionCall(callBuilder.build())
+            if (!thoughtSignature.isNullOrBlank()) {
+                partBuilder.thoughtSignature(Base64.getDecoder().decode(thoughtSignature))
+            }
+            partBuilder.build()
+        }
+        is ContentPart.ToolResult -> {
+            val responseBuilder = FunctionResponse.builder()
+                .name(name)
+                .response(result.toAnyMap())
+            if (callId.isNotBlank()) {
+                responseBuilder.id(callId)
+            }
+            Part.builder().functionResponse(responseBuilder.build()).build()
+        }
     }
 
     private fun ContentSource.toPart(): Part = when (this) {
@@ -322,7 +373,9 @@ class GeminiProvider internal constructor(
             parts().orEmpty().forEach { part ->
                 part.text().orElse(null)?.takeIf { it.isNotEmpty() && !part.thought().orElse(false) }
                     ?.let { add(ContentPart.Text(it)) }
-                part.functionCall().orElse(null)?.let { add(it.toPolyglot()) }
+                part.functionCall().orElse(null)?.let { call ->
+                    add(call.toPolyglot(part.thoughtSignatureBase64()))
+                }
             }
         }
         val reasoning = parts().orEmpty()
@@ -364,9 +417,18 @@ class GeminiProvider internal constructor(
         usageMetadata().orElse(null)?.trafficType()?.orElse(null)?.let { put("trafficType", it.toString()) }
     }
 
-    private fun com.google.genai.types.FunctionCall.toPolyglot(): ContentPart.ToolCall {
+    private fun Part.thoughtSignatureBase64(): String? {
+        val bytes = thoughtSignature().orElse(null)
+        if (bytes == null || bytes.isEmpty()) {
+            return null
+        }
+        return Base64.getEncoder().encodeToString(bytes)
+    }
+
+    private fun FunctionCall.toPolyglot(thoughtSignature: String? = null): ContentPart.ToolCall {
         val arguments = JsonObject(args().orElse(emptyMap()).mapValues { (_, value) -> value.toJsonElement() })
-        return ContentPart.ToolCall(id().orElse(name().orElse("tool")), name().orElse("tool"), arguments)
+        val callName = name().orElse("tool")
+        return ContentPart.ToolCall(id().orElse(callName), callName, arguments, thoughtSignature)
     }
 
     private inline fun <T> sdkCall(block: () -> T): T = try {

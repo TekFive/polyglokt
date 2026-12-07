@@ -61,10 +61,12 @@ sealed interface ContentPart {
     data class Image(val source: ContentSource) : ContentPart
     data class Document(val source: ContentSource) : ContentPart
     data class Audio(val source: ContentSource) : ContentPart
+    @OptIn(ExperimentalVersionOverloading::class)
     data class ToolCall(
         val id: String,
         val name: String,
         val arguments: JsonObject,
+        @IntroducedAt("1.3.1") val thoughtSignature: String? = null,
     ) : ContentPart
 
     data class ToolResult(
