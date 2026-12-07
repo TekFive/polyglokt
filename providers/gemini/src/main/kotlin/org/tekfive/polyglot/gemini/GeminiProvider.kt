@@ -19,6 +19,7 @@ import com.google.genai.types.Part
 import com.google.genai.types.ThinkingConfig
 import com.google.genai.types.Tool
 import com.google.genai.types.ToolConfig
+import com.google.genai.types.ToolType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -115,11 +116,20 @@ class GeminiProvider internal constructor(
     override fun stream(request: ChatRequest): Flow<StreamEvent> = flow {
         val sources = WebSourceCollector()
         val content = mutableListOf<ContentPart>()
-        val text = StringBuilder()
+        val pendingText = StringBuilder()
+        var toolCallIndex = 0
         var usage = Usage()
         val metadata = mutableMapOf<String, String>()
         var finishReason = FinishReason.UNKNOWN
         val config = request.toConfig()
+
+        fun flushPendingText() {
+            if (pendingText.isNotEmpty()) {
+                content += ContentPart.Text(pendingText.toString())
+                pendingText.clear()
+            }
+        }
+
         sdkCall { client.models.generateContentStream(request.target.model, request.toContents(), config) }
             .use { stream ->
                 for (chunk in stream) {
@@ -136,24 +146,39 @@ class GeminiProvider internal constructor(
                     chunk.candidates().orElse(emptyList()).firstOrNull()?.finishReason()?.ifPresent {
                         finishReason = it.toString().toFinishReason()
                     }
-                    chunk.parts().orEmpty().forEach { part ->
+                    for (part in chunk.parts().orEmpty()) {
                         val delta = part.text().orElse(null)
                         if (delta != null) {
-                            if (part.thought().orElse(false)) emit(StreamEvent.ReasoningDelta(delta))
-                            else {
-                                text.append(delta)
+                            if (part.thought().orElse(false)) {
+                                emit(StreamEvent.ReasoningDelta(delta))
+                            } else {
+                                pendingText.append(delta)
                                 emit(StreamEvent.TextDelta(delta))
                             }
                         }
-                        part.functionCall().orElse(null)?.let { call ->
+                        val serverPart = part.toServerToolProviderData()
+                        if (serverPart != null) {
+                            flushPendingText()
+                            content += serverPart
+                        }
+                        val call = part.functionCall().orElse(null)
+                        if (call != null) {
+                            flushPendingText()
                             val toolCall = call.toPolyglot(part.thoughtSignatureBase64())
                             content += toolCall
-                            emit(StreamEvent.ToolCallDelta(content.size - 1, toolCall.id, toolCall.name, toolCall.arguments.toString()))
+                            emit(
+                                StreamEvent.ToolCallDelta(
+                                    toolCallIndex++,
+                                    toolCall.id,
+                                    toolCall.name,
+                                    toolCall.arguments.toString(),
+                                ),
+                            )
                         }
                     }
                 }
             }
-        if (text.isNotEmpty()) content.add(0, ContentPart.Text(text.toString()))
+        flushPendingText()
         emit(StreamEvent.Completed(ChatResponse(
             request.target, content, usage, finishReason, providerMetadata = metadata.toMap(), webSources = sources.toList(),
         )))
@@ -222,7 +247,9 @@ class GeminiProvider internal constructor(
         fun flushToolParts() {
             val parts = pendingToolParts
             if (parts != null) {
-                contents += Content.builder().role("user").parts(parts).build()
+                if (parts.isNotEmpty()) {
+                    contents += Content.builder().role("user").parts(parts).build()
+                }
                 pendingToolParts = null
             }
         }
@@ -238,22 +265,28 @@ class GeminiProvider internal constructor(
                     pendingToolParts = parts
                 }
                 for (part in message.content) {
-                    parts += part.toPart()
+                    val sdkPart = part.toPart()
+                    if (sdkPart != null) {
+                        parts += sdkPart
+                    }
                 }
                 continue
             }
             flushToolParts()
             val role = if (message.role == MessageRole.ASSISTANT) "model" else "user"
-            contents += Content.builder()
-                .role(role)
-                .parts(message.content.map { it.toPart() })
-                .build()
+            val parts = message.content.mapNotNull { it.toPart() }
+            if (parts.isNotEmpty()) {
+                contents += Content.builder()
+                    .role(role)
+                    .parts(parts)
+                    .build()
+            }
         }
         flushToolParts()
         return contents
     }
 
-    private fun ContentPart.toPart(): Part = when (this) {
+    private fun ContentPart.toPart(): Part? = when (this) {
         is ContentPart.Text -> Part.fromText(text)
         is ContentPart.Image -> source.toPart()
         is ContentPart.Document -> source.toPart()
@@ -279,6 +312,13 @@ class GeminiProvider internal constructor(
                 responseBuilder.id(callId)
             }
             Part.builder().functionResponse(responseBuilder.build()).build()
+        }
+        is ContentPart.ProviderData -> {
+            if (provider != ID || vertexAi) {
+                null
+            } else {
+                Part.fromJson(data.toString())
+            }
         }
     }
 
@@ -355,25 +395,42 @@ class GeminiProvider internal constructor(
             sdkTools += Tool.builder().googleSearch(googleSearch).build()
         }
         if (sdkTools.isNotEmpty()) builder.tools(sdkTools)
-        toolChoice?.let { choice ->
-            val functionConfig = FunctionCallingConfig.builder()
-            when (choice) {
-                ToolChoice.Auto -> functionConfig.mode("AUTO")
-                ToolChoice.None -> functionConfig.mode("NONE")
-                ToolChoice.Required -> functionConfig.mode("ANY")
-                is ToolChoice.Named -> functionConfig.mode("ANY").allowedFunctionNames(choice.name)
+        // Gemini Developer API requires includeServerSideToolInvocations when mixing built-in search and functions.
+        val includeServerSideToolInvocations = !vertexAi && webSearch != null && tools.isNotEmpty()
+        val choice = toolChoice
+        if (choice != null || includeServerSideToolInvocations) {
+            val toolConfig = ToolConfig.builder()
+            if (includeServerSideToolInvocations) {
+                toolConfig.includeServerSideToolInvocations(true)
             }
-            builder.toolConfig(ToolConfig.builder().functionCallingConfig(functionConfig.build()).build())
+            if (choice != null) {
+                val functionConfig = FunctionCallingConfig.builder()
+                when (choice) {
+                    ToolChoice.Auto -> functionConfig.mode("AUTO")
+                    ToolChoice.None -> functionConfig.mode("NONE")
+                    ToolChoice.Required -> functionConfig.mode("ANY")
+                    is ToolChoice.Named -> functionConfig.mode("ANY").allowedFunctionNames(choice.name)
+                }
+                toolConfig.functionCallingConfig(functionConfig.build())
+            }
+            builder.toolConfig(toolConfig.build())
         }
         return builder.build()
     }
 
     private fun GenerateContentResponse.toPolyglot(request: ChatRequest): ChatResponse {
         val content = buildList {
-            parts().orEmpty().forEach { part ->
-                part.text().orElse(null)?.takeIf { it.isNotEmpty() && !part.thought().orElse(false) }
-                    ?.let { add(ContentPart.Text(it)) }
-                part.functionCall().orElse(null)?.let { call ->
+            for (part in parts().orEmpty()) {
+                val partText = part.text().orElse(null)
+                if (partText != null && partText.isNotEmpty() && !part.thought().orElse(false)) {
+                    add(ContentPart.Text(partText))
+                }
+                val serverPart = part.toServerToolProviderData()
+                if (serverPart != null) {
+                    add(serverPart)
+                }
+                val call = part.functionCall().orElse(null)
+                if (call != null) {
                     add(call.toPolyglot(part.thoughtSignatureBase64()))
                 }
             }
@@ -403,11 +460,47 @@ class GeminiProvider internal constructor(
     }
 
     private fun GenerateContentResponse.collectWebSources(sources: WebSourceCollector) {
-        candidates().orElse(emptyList()).forEach { candidate ->
-            candidate.groundingMetadata().flatMap { it.groundingChunks() }.orElse(emptyList()).forEach { chunk ->
+        for (candidate in candidates().orElse(emptyList())) {
+            for (chunk in candidate.groundingMetadata().flatMap { it.groundingChunks() }.orElse(emptyList())) {
                 chunk.web().ifPresent { sources.add(it.uri().orElse(null), it.title().orElse(null)) }
             }
+            val parts = candidate.content().flatMap { it.parts() }.orElse(emptyList())
+            for (part in parts) {
+                val toolResponse = part.toolResponse().orElse(null) ?: continue
+                val toolType = toolResponse.toolType().orElse(null)?.knownEnum()
+                if (toolType in WEB_SOURCE_TOOL_TYPES) {
+                    collectWebSourcesFromValue(toolResponse.response().orElse(null), sources)
+                }
+            }
         }
+    }
+
+    private fun collectWebSourcesFromValue(value: Any?, sources: WebSourceCollector) {
+        when (value) {
+            is Map<*, *> -> {
+                val url = (value["url"] as? String) ?: (value["uri"] as? String)
+                if (url != null && (url.startsWith("https://") || url.startsWith("http://"))) {
+                    sources.add(url, value["title"] as? String)
+                }
+                for (entryValue in value.values) {
+                    collectWebSourcesFromValue(entryValue, sources)
+                }
+            }
+            is Iterable<*> -> {
+                for (item in value) {
+                    collectWebSourcesFromValue(item, sources)
+                }
+            }
+        }
+    }
+
+    private fun Part.toServerToolProviderData(): ContentPart.ProviderData? {
+        val type = when {
+            toolCall().isPresent -> SERVER_TOOL_CALL_TYPE
+            toolResponse().isPresent -> SERVER_TOOL_RESPONSE_TYPE
+            else -> return null
+        }
+        return ContentPart.ProviderData(ID, type, JSON.parseToJsonElement(toJson()))
     }
 
     private fun GenerateContentResponse.servingMetadata(): Map<String, String> = buildMap {
@@ -471,6 +564,13 @@ class GeminiProvider internal constructor(
             Capability.EMBEDDINGS,
         )
         private val JSON = Json { ignoreUnknownKeys = true }
+        private const val SERVER_TOOL_CALL_TYPE = "toolCall"
+        private const val SERVER_TOOL_RESPONSE_TYPE = "toolResponse"
+        private val WEB_SOURCE_TOOL_TYPES = setOf(
+            ToolType.Known.GOOGLE_SEARCH_WEB,
+            ToolType.Known.GOOGLE_SEARCH_IMAGE,
+            ToolType.Known.URL_CONTEXT,
+        )
     }
 }
 

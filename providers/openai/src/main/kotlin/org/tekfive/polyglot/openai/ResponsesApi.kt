@@ -107,12 +107,13 @@ private fun Message.inputItems(cached: Boolean): List<ResponseInputItem> = build
         add(ResponseInputItem.ofEasyInputMessage(message.build()))
     }
 
-    content.forEachIndexed { index, part ->
-        val breakpoint = cached && index == content.lastIndex
+    val portableContent = content.filterNot { it is ContentPart.ProviderData }
+    portableContent.forEachIndexed { index, part ->
+        val breakpoint = cached && index == portableContent.lastIndex
         when (part) {
             is ContentPart.Text -> {
                 pendingText.append(part.text)
-                if (content.getOrNull(index + 1) !is ContentPart.Text) {
+                if (portableContent.getOrNull(index + 1) !is ContentPart.Text) {
                     addText(pendingText.toString(), breakpoint)
                     pendingText.clear()
                 }

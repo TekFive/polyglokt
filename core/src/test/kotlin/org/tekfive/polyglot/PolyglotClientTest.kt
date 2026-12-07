@@ -94,6 +94,60 @@ class PolyglotClientTest {
     }
 
     @Test
+    fun `conversation preserves provider data parts without executing them as client tools`() = runTest {
+        var calls = 0
+        val capturedRequests = mutableListOf<ChatRequest>()
+        val serverToolCall = ContentPart.ProviderData(primary.provider, "toolCall", JsonObject(emptyMap()))
+        val serverToolResponse = ContentPart.ProviderData(primary.provider, "toolResponse", JsonObject(emptyMap()))
+        val provider = object : ChatProvider {
+            override val id = primary.provider
+            override val capabilities = setOf(Capability.CHAT, Capability.TOOLS)
+            override suspend fun complete(request: ChatRequest): ChatResponse {
+                capturedRequests += request
+                calls++
+                return if (calls == 1) {
+                    ChatResponse(
+                        primary,
+                        listOf(
+                            serverToolCall,
+                            serverToolResponse,
+                            ContentPart.ToolCall("1", "weather", JsonObject(emptyMap()), thoughtSignature = "sig-1"),
+                        ),
+                        finishReason = FinishReason.TOOL_CALLS,
+                    )
+                } else {
+                    ChatResponse(primary, listOf(serverToolCall, serverToolResponse, ContentPart.Text("sunny")))
+                }
+            }
+        }
+        val executedTools = mutableListOf<String>()
+        val conversation = Conversation(
+            client = PolyglotClient(listOf(provider)),
+            target = primary,
+            tools = listOf(ToolDefinition("weather", "Weather", JsonObject(emptyMap()))),
+            toolExecutor = ToolExecutor { call ->
+                executedTools += call.name
+                ToolExecutionResult(JsonPrimitive("72F"))
+            },
+        )
+
+        val answer = conversation.say("How is it?")
+        assertEquals("sunny", answer.text)
+        assertEquals(listOf("weather"), executedTools)
+        assertEquals(
+            listOf(
+                serverToolCall,
+                serverToolResponse,
+                ContentPart.ToolCall("1", "weather", JsonObject(emptyMap()), thoughtSignature = "sig-1"),
+            ),
+            capturedRequests[1].messages[1].content,
+        )
+        assertFailsWith<IllegalArgumentException> {
+            ContentPart.ProviderData(primary.provider, "   ", JsonObject(emptyMap()))
+        }
+    }
+
+    @Test
     fun `json output needs a provider with a JSON mode`() = runTest {
         var calls = 0
         val client = PolyglotClient(listOf(stubProvider(primary.provider) { calls++; ChatResponse(primary, emptyList()) }))

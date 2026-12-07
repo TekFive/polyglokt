@@ -75,6 +75,20 @@ sealed interface ContentPart {
         val result: JsonElement,
         val isError: Boolean = false,
     ) : ContentPart
+
+    /**
+     * Opaque provider-specific content preserved for multi-turn replay within [provider], such as
+     * server-side tool invocations and their responses. Other providers ignore it.
+     */
+    data class ProviderData(
+        val provider: ProviderId,
+        val type: String,
+        val data: JsonElement,
+    ) : ContentPart {
+        init {
+            require(type.isNotBlank()) { "Provider data type must not be blank" }
+        }
+    }
 }
 
 sealed interface ContentSource {

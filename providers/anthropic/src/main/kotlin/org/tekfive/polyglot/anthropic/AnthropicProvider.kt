@@ -176,8 +176,10 @@ class AnthropicProvider private constructor(
 
         messages.forEachIndexed { index, message ->
             if (message.role == MessageRole.SYSTEM) return@forEachIndexed
-            val blocks = message.content.mapIndexed { partIndex, part ->
-                val cached = index in caching?.messageBreakpoints.orEmpty() && partIndex == message.content.lastIndex
+            val portableParts = message.content.filterNot { it is ContentPart.ProviderData }
+            if (portableParts.isEmpty()) return@forEachIndexed
+            val blocks = portableParts.mapIndexed { partIndex, part ->
+                val cached = index in caching?.messageBreakpoints.orEmpty() && partIndex == portableParts.lastIndex
                 when (part) {
                     is ContentPart.Text -> ContentBlockParam.ofText(TextBlockParam.builder().text(part.text).apply {
                         if (cached) {

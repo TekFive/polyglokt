@@ -180,9 +180,11 @@ class BedrockProvider private constructor(
             }
             this.messages = this@toSdk.messages.mapIndexedNotNull { index, message ->
                 if (message.role == MessageRole.SYSTEM) return@mapIndexedNotNull null
+                val portableParts = message.content.filterNot { it is ContentPart.ProviderData }
+                if (portableParts.isEmpty()) return@mapIndexedNotNull null
                 Message {
                     role = if (message.role == MessageRole.ASSISTANT) ConversationRole.Assistant else ConversationRole.User
-                    content = message.content.map { it.toSdk() } +
+                    content = portableParts.map { it.toSdk() } +
                         if (index in breakpoints) listOf(ContentBlock.CachePoint(cachePoint!!)) else emptyList()
                 }
             }

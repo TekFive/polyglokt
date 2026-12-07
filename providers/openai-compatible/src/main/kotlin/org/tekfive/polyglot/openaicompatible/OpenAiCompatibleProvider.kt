@@ -242,7 +242,7 @@ class OpenAiCompatibleProvider(
             if (stream) putJsonObject("stream_options") { put("include_usage", true) }
             putJsonArray("messages") {
                 request.messages.forEachIndexed { index, value ->
-                    val mapped = message(value)
+                    val mapped = message(value) ?: return@forEachIndexed
                     add(if (index in request.caching?.messageBreakpoints.orEmpty()) withCacheBreakpoint(mapped) else mapped)
                 }
             }
@@ -299,39 +299,45 @@ class OpenAiCompatibleProvider(
         }
     }
 
-    private fun message(message: Message): JsonObject = buildJsonObject {
-        put("role", message.role.name.lowercase())
-        val textOnly = message.content.all { it is ContentPart.Text }
-        if (textOnly) {
-            put("content", message.text)
-            return@buildJsonObject
+    private fun message(message: Message): JsonObject? {
+        val portableParts = message.content.filterNot { it is ContentPart.ProviderData }
+        if (portableParts.isEmpty()) {
+            return null
         }
-        val toolCallParts = message.content.filterIsInstance<ContentPart.ToolCall>()
-        val toolResult = message.content.singleOrNull() as? ContentPart.ToolResult
-        if (toolResult != null) {
-            put("role", "tool")
-            put("tool_call_id", toolResult.callId)
-            put("content", toolResult.result.toString())
-            return@buildJsonObject
-        }
-        putJsonArray("content") {
-            message.content.forEach { part ->
-                when (part) {
-                    is ContentPart.Text -> add(buildJsonObject { put("type", "text"); put("text", part.text) })
-                    is ContentPart.Image -> add(imagePart(part.source))
-                    is ContentPart.Audio -> add(audioPart(part.source))
-                    is ContentPart.Document -> error("The OpenAI-compatible format has no portable document part")
-                    is ContentPart.ToolCall, is ContentPart.ToolResult -> Unit
+        return buildJsonObject {
+            put("role", message.role.name.lowercase())
+            val textOnly = portableParts.all { it is ContentPart.Text }
+            if (textOnly) {
+                put("content", message.text)
+                return@buildJsonObject
+            }
+            val toolCallParts = portableParts.filterIsInstance<ContentPart.ToolCall>()
+            val toolResult = portableParts.singleOrNull() as? ContentPart.ToolResult
+            if (toolResult != null) {
+                put("role", "tool")
+                put("tool_call_id", toolResult.callId)
+                put("content", toolResult.result.toString())
+                return@buildJsonObject
+            }
+            putJsonArray("content") {
+                portableParts.forEach { part ->
+                    when (part) {
+                        is ContentPart.Text -> add(buildJsonObject { put("type", "text"); put("text", part.text) })
+                        is ContentPart.Image -> add(imagePart(part.source))
+                        is ContentPart.Audio -> add(audioPart(part.source))
+                        is ContentPart.Document -> error("The OpenAI-compatible format has no portable document part")
+                        is ContentPart.ToolCall, is ContentPart.ToolResult, is ContentPart.ProviderData -> Unit
+                    }
                 }
             }
-        }
-        if (toolCallParts.isNotEmpty()) putJsonArray("tool_calls") {
-            toolCallParts.forEach { call ->
-                add(buildJsonObject {
-                    put("id", call.id)
-                    put("type", "function")
-                    putJsonObject("function") { put("name", call.name); put("arguments", call.arguments.toString()) }
-                })
+            if (toolCallParts.isNotEmpty()) putJsonArray("tool_calls") {
+                toolCallParts.forEach { call ->
+                    add(buildJsonObject {
+                        put("id", call.id)
+                        put("type", "function")
+                        putJsonObject("function") { put("name", call.name); put("arguments", call.arguments.toString()) }
+                    })
+                }
             }
         }
     }

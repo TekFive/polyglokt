@@ -37,14 +37,14 @@ repositories {
 }
 
 dependencies {
-    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.3.1")
-    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.3.1")
+    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.3.2")
+    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.3.2")
     // Add only what you use:
-    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.3.1")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.3.1")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.3.1")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.3.1")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.3.1")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.3.2")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.3.2")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.3.2")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.3.2")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.3.2")
 }
 ```
 
@@ -59,7 +59,7 @@ repositories {
 }
 
 dependencies {
-    val polyglotKtVersion = "v1.3.1" // release tag or commit hash
+    val polyglotKtVersion = "v1.3.2" // release tag or commit hash
     implementation("com.github.TekFive.polyglotkt:polyglotkt-core:$polyglotKtVersion")
     implementation("com.github.TekFive.polyglotkt:polyglotkt-grok:$polyglotKtVersion")
 }

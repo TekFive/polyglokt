@@ -16,8 +16,10 @@ import org.tekfive.polyglot.ContentPart
 import org.tekfive.polyglot.Message
 import org.tekfive.polyglot.MessageRole
 import org.tekfive.polyglot.ModelTarget
+import org.tekfive.polyglot.ProviderId
 import org.tekfive.polyglot.StreamEvent
 import org.tekfive.polyglot.ToolDefinition
+import org.tekfive.polyglot.WebSearchOptions
 import java.util.Base64
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -285,6 +287,241 @@ class ToolCallingTest {
                     "Thanks, one more question.",
                     contents[5].jsonObject.getValue("parts").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content,
                 )
+            }
+        }
+    }
+
+    @Test
+    fun `preserves server-side tool invocations for replay without exposing them as client tool calls`() = runBlocking {
+        val searchSignature = Base64.getEncoder().encodeToString("server-search-signature".toByteArray())
+        val functionSignature = Base64.getEncoder().encodeToString("client-function-signature".toByteArray())
+        val mixedTurnBody = """
+            {
+              "candidates": [
+                {
+                  "finishReason": "STOP",
+                  "content": {
+                    "role": "model",
+                    "parts": [
+                      {"text": "Need to search first, then look up weather.", "thought": true},
+                      {
+                        "toolCall": {
+                          "id": "srv-1",
+                          "toolType": "GOOGLE_SEARCH_WEB",
+                          "args": {"queries": ["northernmost city in US"]}
+                        },
+                        "thoughtSignature": "$searchSignature"
+                      },
+                      {
+                        "toolResponse": {
+                          "id": "srv-1",
+                          "toolType": "GOOGLE_SEARCH_WEB",
+                          "response": {
+                            "results": [
+                              {"url": "https://example.test/utqiagvik", "title": "Utqiagvik, Alaska"}
+                            ]
+                          }
+                        }
+                      },
+                      {
+                        "functionCall": {
+                          "id": "call-1",
+                          "name": "weather",
+                          "args": {"city": "Utqiagvik"}
+                        },
+                        "thoughtSignature": "$functionSignature"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        MockWebServer().use { server ->
+            server.start()
+            GeminiProvider(GeminiConfig("secret", baseUrl = server.url("/").toString())).use { provider ->
+                val target = ModelTarget(provider.id, "gemini-3.8-flash")
+                val turn1Request = ChatRequest(
+                    target = target,
+                    messages = listOf(Message.user("Weather in the northernmost US city?")),
+                    tools = tools,
+                    webSearch = WebSearchOptions(),
+                )
+
+                for (streaming in listOf(false, true)) {
+                    val turn1Body = if (streaming) {
+                        "data: ${mixedTurnBody.replace("\n", "")}\n\n"
+                    } else {
+                        mixedTurnBody
+                    }
+                    server.enqueue(
+                        MockResponse.Builder()
+                            .setHeader("Content-Type", if (streaming) "text/event-stream" else "application/json")
+                            .body(turn1Body)
+                            .build(),
+                    )
+                    server.enqueue(
+                        MockResponse.Builder()
+                            .setHeader("Content-Type", "application/json")
+                            .body(finalAnswerBody)
+                            .build(),
+                    )
+
+                    val firstResponse = if (streaming) {
+                        val events = provider.stream(turn1Request).toList()
+                        val toolDeltas = events.filterIsInstance<StreamEvent.ToolCallDelta>()
+                        assertEquals(1, toolDeltas.size)
+                        assertEquals(0, toolDeltas[0].index)
+                        assertEquals("call-1", toolDeltas[0].id)
+                        assertEquals("weather", toolDeltas[0].name)
+                        assertIs<StreamEvent.Completed>(events.last()).response
+                    } else {
+                        provider.complete(turn1Request)
+                    }
+                    server.takeRequest()
+
+                    assertEquals(1, firstResponse.toolCalls.size)
+                    assertEquals(
+                        ContentPart.ToolCall(
+                            id = "call-1",
+                            name = "weather",
+                            arguments = buildJsonObject { put("city", "Utqiagvik") },
+                            thoughtSignature = functionSignature,
+                        ),
+                        firstResponse.toolCalls.single(),
+                    )
+                    assertEquals(3, firstResponse.content.size)
+                    val serverCallPart = assertIs<ContentPart.ProviderData>(firstResponse.content[0])
+                    assertEquals(GeminiProvider.ID, serverCallPart.provider)
+                    assertEquals("toolCall", serverCallPart.type)
+                    val serverResponsePart = assertIs<ContentPart.ProviderData>(firstResponse.content[1])
+                    assertEquals(GeminiProvider.ID, serverResponsePart.provider)
+                    assertEquals("toolResponse", serverResponsePart.type)
+                    assertIs<ContentPart.ToolCall>(firstResponse.content[2])
+
+                    val secondResponse = provider.complete(
+                        ChatRequest(
+                            target = target,
+                            messages = listOf(
+                                Message.user("Weather in the northernmost US city?"),
+                                Message(MessageRole.ASSISTANT, firstResponse.content),
+                                Message(
+                                    MessageRole.TOOL,
+                                    listOf(
+                                        ContentPart.ToolResult(
+                                            callId = "call-1",
+                                            name = "weather",
+                                            result = buildJsonObject { put("tempF", 15) },
+                                        ),
+                                    ),
+                                ),
+                            ),
+                            tools = tools,
+                            webSearch = WebSearchOptions(),
+                        ),
+                    )
+                    assertEquals("72F and 10:00 AM.", secondResponse.text)
+
+                    val body = Json.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject
+                    assertEquals(
+                        JsonPrimitive(true),
+                        body.getValue("toolConfig").jsonObject["includeServerSideToolInvocations"],
+                    )
+                    val contents = body.getValue("contents").jsonArray
+                    assertEquals(3, contents.size)
+
+                    val modelParts = contents[1].jsonObject.getValue("parts").jsonArray
+                    assertEquals(3, modelParts.size)
+
+                    val replayedToolCallPart = modelParts[0].jsonObject
+                    assertEquals(searchSignature, replayedToolCallPart["thoughtSignature"]?.jsonPrimitive?.content)
+                    val replayedToolCall = replayedToolCallPart.getValue("toolCall").jsonObject
+                    assertEquals("srv-1", replayedToolCall.getValue("id").jsonPrimitive.content)
+                    assertEquals("GOOGLE_SEARCH_WEB", replayedToolCall.getValue("toolType").jsonPrimitive.content)
+
+                    val replayedToolResponsePart = modelParts[1].jsonObject
+                    val replayedToolResponse = replayedToolResponsePart.getValue("toolResponse").jsonObject
+                    assertEquals("srv-1", replayedToolResponse.getValue("id").jsonPrimitive.content)
+                    assertEquals("GOOGLE_SEARCH_WEB", replayedToolResponse.getValue("toolType").jsonPrimitive.content)
+
+                    val replayedFunctionCallPart = modelParts[2].jsonObject
+                    assertEquals(functionSignature, replayedFunctionCallPart["thoughtSignature"]?.jsonPrimitive?.content)
+                    val replayedFunctionCall = replayedFunctionCallPart.getValue("functionCall").jsonObject
+                    assertEquals("call-1", replayedFunctionCall.getValue("id").jsonPrimitive.content)
+                    assertEquals("weather", replayedFunctionCall.getValue("name").jsonPrimitive.content)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `preserves stream part order after server-side tool invocations and ignores foreign provider data`() = runBlocking {
+        val chunk1 = """
+            {"candidates":[{"content":{"role":"model","parts":[{"toolCall":{"id":"srv-1","toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["q"]}}}]}}]}
+        """.trimIndent()
+        val chunk2 = """
+            {"candidates":[{"content":{"role":"model","parts":[{"toolResponse":{"id":"srv-1","toolType":"GOOGLE_SEARCH_WEB","response":{"results":[]}}}]}}]}
+        """.trimIndent()
+        val chunk3 = """
+            {"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"Final "},{"text":"answer."}]}}]}
+        """.trimIndent()
+
+        MockWebServer().use { server ->
+            server.start()
+            GeminiProvider(GeminiConfig("secret", baseUrl = server.url("/").toString())).use { provider ->
+                server.enqueue(
+                    MockResponse.Builder()
+                        .setHeader("Content-Type", "text/event-stream")
+                        .body("data: $chunk1\n\ndata: $chunk2\n\ndata: $chunk3\n\n")
+                        .build(),
+                )
+                server.enqueue(
+                    MockResponse.Builder()
+                        .setHeader("Content-Type", "application/json")
+                        .body(finalAnswerBody)
+                        .build(),
+                )
+
+                val target = ModelTarget(provider.id, "gemini-3.8-flash")
+                val events = provider.stream(
+                    ChatRequest(
+                        target = target,
+                        messages = listOf(Message.user("hello")),
+                        tools = tools,
+                        webSearch = WebSearchOptions(),
+                    ),
+                ).toList()
+                server.takeRequest()
+
+                val streamed = assertIs<StreamEvent.Completed>(events.last()).response
+                assertEquals("Final answer.", streamed.text)
+                assertEquals(3, streamed.content.size)
+                assertEquals("toolCall", assertIs<ContentPart.ProviderData>(streamed.content[0]).type)
+                assertEquals("toolResponse", assertIs<ContentPart.ProviderData>(streamed.content[1]).type)
+                assertEquals(ContentPart.Text("Final answer."), streamed.content[2])
+
+                provider.complete(
+                    ChatRequest(
+                        target = target,
+                        messages = listOf(
+                            Message.user("hello"),
+                            Message(
+                                MessageRole.ASSISTANT,
+                                listOf(
+                                    ContentPart.ProviderData(ProviderId("other"), "opaque", buildJsonObject { put("k", "v") }),
+                                    ContentPart.Text("Prior reply."),
+                                ),
+                            ),
+                            Message.user("follow up"),
+                        ),
+                    ),
+                )
+
+                val body = Json.parseToJsonElement(server.takeRequest().body!!.utf8()).jsonObject
+                val assistantParts = body.getValue("contents").jsonArray[1].jsonObject.getValue("parts").jsonArray
+                assertEquals(1, assistantParts.size)
+                assertEquals("Prior reply.", assistantParts.single().jsonObject.getValue("text").jsonPrimitive.content)
             }
         }
     }
