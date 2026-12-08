@@ -40,8 +40,17 @@ interface EmbeddingProvider : ModelProvider {
     suspend fun embed(request: EmbeddingRequest): EmbeddingResponse
 }
 
-data class BatchItem(val id: String, val request: ChatRequest)
-data class BatchHandle(val provider: ProviderId, val id: String)
+data class BatchItem(val id: String, val request: ChatRequest) {
+    init {
+        require(id.isNotBlank()) { "Batch item ID must not be blank" }
+    }
+}
+
+data class BatchHandle(val provider: ProviderId, val id: String) {
+    init {
+        require(id.isNotBlank()) { "Batch handle ID must not be blank" }
+    }
+}
 
 enum class BatchState {
     QUEUED,
@@ -52,10 +61,12 @@ enum class BatchState {
     CANCELLED,
 }
 
+@OptIn(ExperimentalVersionOverloading::class)
 data class BatchStatus(
     val handle: BatchHandle,
     val state: BatchState,
     val counts: Map<String, Long> = emptyMap(),
+    @IntroducedAt("1.5.0") val metadata: Map<String, String> = emptyMap(),
 )
 
 data class BatchResult(
@@ -70,6 +81,12 @@ interface BatchProvider : ModelProvider {
     suspend fun results(handle: BatchHandle): List<BatchResult>
     suspend fun cancel(handle: BatchHandle): BatchStatus =
         throw UnsupportedCapabilityException(id, Capability.BATCH, "Batch cancellation is not supported")
+
+    /**
+     * Deletes provider-side batch records and associated input/output files when supported.
+     * Implementations should treat already-deleted resources as a no-op.
+     */
+    suspend fun delete(handle: BatchHandle) = Unit
 }
 
 enum class ProviderErrorKind {

@@ -111,6 +111,38 @@ class PolyglotClient(
     suspend fun deleteCachedContent(handle: CachedContentHandle) =
         cacheProvider(handle.target.provider).deleteCachedContent(handle)
 
+    suspend fun submitBatch(items: List<BatchItem>): BatchHandle {
+        require(items.isNotEmpty()) { "Batch items must not be empty" }
+        val targetProviders = items.map { it.request.target.provider }.distinct()
+        require(targetProviders.size == 1) {
+            "All batch items must target a single provider, found: $targetProviders"
+        }
+        val provider = batchProvider(targetProviders.single())
+        items.validateForBatch(provider)
+        return provider.submit(items)
+    }
+
+    suspend fun batchStatus(handle: BatchHandle): BatchStatus =
+        batchProvider(handle.provider).status(handle)
+
+    suspend fun batchResults(handle: BatchHandle): List<BatchResult> =
+        batchProvider(handle.provider).results(handle)
+
+    suspend fun cancelBatch(handle: BatchHandle): BatchStatus =
+        batchProvider(handle.provider).cancel(handle)
+
+    suspend fun deleteBatch(handle: BatchHandle) =
+        batchProvider(handle.provider).delete(handle)
+
+    private fun batchProvider(id: ProviderId): BatchProvider {
+        val provider = provider(id) as? BatchProvider
+            ?: throw UnsupportedCapabilityException(id, Capability.BATCH)
+        if (Capability.BATCH !in provider.capabilities) {
+            throw UnsupportedCapabilityException(id, Capability.BATCH)
+        }
+        return provider
+    }
+
     private fun cacheProvider(id: ProviderId): CachedContentProvider = provider(id) as? CachedContentProvider
         ?: throw UnsupportedCapabilityException(id, Capability.CACHED_CONTENT)
 
@@ -118,30 +150,6 @@ class PolyglotClient(
         ?: throw UnsupportedCapabilityException(id, Capability.CHAT)
 
     private fun requireCapabilities(provider: ChatProvider, request: ChatRequest, streaming: Boolean = false) {
-        request.validateCaching(provider)
-        request.validateInferenceSpeed(provider)
-        request.validateWebSearch(provider)
-        val required = buildSet {
-            add(Capability.CHAT)
-            if (streaming) add(Capability.STREAMING)
-            if (request.tools.isNotEmpty() || request.caching?.cachedContent?.toolNames?.isNotEmpty() == true) {
-                add(Capability.TOOLS)
-                if (streaming) add(Capability.STREAMING_TOOL_CALLS)
-            }
-            if (request.responseFormat is ResponseFormat.JsonSchema) add(Capability.STRUCTURED_OUTPUT)
-            if (request.responseFormat == ResponseFormat.Json) add(Capability.JSON_OUTPUT)
-            if (request.options.reasoningEffort != null) add(Capability.REASONING)
-            request.messages.flatMap { it.content }.forEach {
-                when (it) {
-                    is ContentPart.Image -> add(Capability.IMAGE_INPUT)
-                    is ContentPart.Document -> add(Capability.DOCUMENT_INPUT)
-                    is ContentPart.Audio -> add(Capability.AUDIO_INPUT)
-                    else -> Unit
-                }
-            }
-        }
-        required.firstOrNull { it !in provider.capabilities }?.let {
-            throw UnsupportedCapabilityException(provider.id, it)
-        }
+        request.validateChatCapabilities(provider, streaming)
     }
 }

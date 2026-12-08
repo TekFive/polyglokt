@@ -7,6 +7,7 @@ import com.openai.core.JsonValue
 import com.openai.models.Reasoning
 import com.openai.models.ReasoningEffort
 import com.openai.models.ResponseFormatJsonObject
+import com.openai.models.ResponsesModel
 import com.openai.models.responses.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -137,13 +138,37 @@ private fun Message.inputItems(cached: Boolean): List<ResponseInputItem> = build
     }
 }
 
-internal fun Response.toPolyglot(request: ChatRequest): ChatResponse = try {
-    parseOutput(request)
+internal fun ChatRequest.usesResponsesApi(): Boolean = webSearch != null
+
+internal fun Response.toPolyglot(request: ChatRequest): ChatResponse = toPolyglot(
+    target = request.target,
+    parseStructuredOutput = { text ->
+        if (request.responseFormat != ResponseFormat.Text && text.isNotBlank()) {
+            runCatching { Json.parseToJsonElement(text) }.getOrNull()
+        } else null
+    },
+)
+
+internal fun Response.toPolyglot(
+    target: ModelTarget,
+    parseStructuredOutput: (String) -> JsonElement?,
+): ChatResponse = try {
+    parseOutput(target, parseStructuredOutput)
 } catch (error: OpenAIInvalidDataException) {
     throw ProviderException(OpenAiProvider.ID, ProviderErrorKind.INVALID_RESPONSE, "Invalid OpenAI response", cause = error)
 }
 
-private fun Response.parseOutput(request: ChatRequest): ChatResponse {
+internal fun ResponsesModel.modelName(): String = when {
+    isString() -> asString()
+    isChat() -> asChat().asString()
+    isOnly() -> asOnly().asString()
+    else -> _json().orElse(null)?.asString()?.orElse(null) ?: toString()
+}
+
+private fun Response.parseOutput(
+    target: ModelTarget,
+    parseStructuredOutput: (String) -> JsonElement?,
+): ChatResponse {
     error().ifPresent { throw responseError(it.code().asString(), it.message()) }
     val sources = WebSourceCollector()
     val reasoning = StringBuilder()
@@ -195,7 +220,7 @@ private fun Response.parseOutput(request: ChatRequest): ChatResponse {
     }
     val text = content.filterIsInstance<ContentPart.Text>().joinToString("") { it.text }
     return ChatResponse(
-        target = request.target,
+        target = target,
         content = content,
         usage = usage().orElse(null)?.let {
             val inputDetails = it._inputTokensDetails().asKnown().orElse(null)
@@ -208,9 +233,7 @@ private fun Response.parseOutput(request: ChatRequest): ChatResponse {
             )
         } ?: Usage(),
         finishReason = finishReason,
-        structuredOutput = if (request.responseFormat != ResponseFormat.Text && text.isNotBlank()) {
-            runCatching { Json.parseToJsonElement(text) }.getOrNull()
-        } else null,
+        structuredOutput = parseStructuredOutput(text),
         providerMetadata = buildMap {
             put("requestId", id())
             serviceTier().ifPresent { put("serviceTier", it.asString()) }

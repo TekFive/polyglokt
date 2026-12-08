@@ -36,6 +36,11 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.longOrNull
+import org.tekfive.polyglot.BatchHandle
+import org.tekfive.polyglot.BatchItem
+import org.tekfive.polyglot.BatchProvider
+import org.tekfive.polyglot.BatchResult
+import org.tekfive.polyglot.BatchStatus
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.ChatProvider
 import org.tekfive.polyglot.WebSourceCollector
@@ -50,6 +55,7 @@ import org.tekfive.polyglot.EmbeddingResponse
 import org.tekfive.polyglot.FinishReason
 import org.tekfive.polyglot.MessageRole
 import org.tekfive.polyglot.ModelCatalogProvider
+import org.tekfive.polyglot.ModelTarget
 import org.tekfive.polyglot.ProviderErrorKind
 import org.tekfive.polyglot.ProviderException
 import org.tekfive.polyglot.ProviderId
@@ -90,9 +96,10 @@ class GeminiConfig(
 }
 
 class GeminiProvider internal constructor(
-    private val client: Client,
-    private val vertexAi: Boolean,
-) : ChatProvider, EmbeddingProvider, CachedContentProvider, ModelCatalogProvider, AutoCloseable {
+    internal val client: Client,
+    internal val vertexAi: Boolean,
+    internal val batchInlineMaxBytes: Int = DEFAULT_BATCH_INLINE_MAX_BYTES,
+) : ChatProvider, EmbeddingProvider, CachedContentProvider, ModelCatalogProvider, BatchProvider, AutoCloseable {
     constructor(config: GeminiConfig) : this(
         Client.builder()
             .vertexAI(config.vertexAi)
@@ -257,6 +264,26 @@ class GeminiProvider internal constructor(
         Unit
     }
 
+    override suspend fun submit(items: List<BatchItem>): BatchHandle {
+        return submitGeminiBatch(items)
+    }
+
+    override suspend fun status(handle: BatchHandle): BatchStatus {
+        return getGeminiBatchStatus(handle)
+    }
+
+    override suspend fun results(handle: BatchHandle): List<BatchResult> {
+        return getGeminiBatchResults(handle)
+    }
+
+    override suspend fun cancel(handle: BatchHandle): BatchStatus {
+        return cancelGeminiBatch(handle)
+    }
+
+    override suspend fun delete(handle: BatchHandle) {
+        deleteGeminiBatch(handle)
+    }
+
     private fun com.google.genai.types.CachedContent.toHandle(target: org.tekfive.polyglot.ModelTarget, toolNames: Set<String>) = CachedContentHandle(
         target = target,
         id = name().orElseThrow { ProviderException(ID, ProviderErrorKind.INVALID_RESPONSE, "Gemini returned no cache ID") },
@@ -267,7 +294,7 @@ class GeminiProvider internal constructor(
 
     override fun close() = client.close()
 
-    private fun ChatRequest.toContents(): List<Content> {
+    internal fun ChatRequest.toContents(): List<Content> {
         val contents = mutableListOf<Content>()
         var pendingToolParts: MutableList<Part>? = null
 
@@ -356,21 +383,23 @@ class GeminiProvider internal constructor(
             .build()
     }
 
-    private fun ChatRequest.toConfig(): GenerateContentConfig {
+    internal fun ChatRequest.toConfig(forBatch: Boolean = false): GenerateContentConfig {
         validateCaching(this@GeminiProvider)
         validateInferenceSpeed(this@GeminiProvider)
         validateWebSearch(this@GeminiProvider)
         require(providerOptions.isEmpty()) { "Gemini providerOptions are not yet supported; use the typed request options" }
         val builder = GenerateContentConfig.builder()
-        options.inferenceSpeed?.let { speed ->
-            if (vertexAi) {
-                // Force shared serving so a provisioned reservation cannot mask the selected tier.
-                builder.httpOptions(HttpOptions.builder().headers(buildMap {
-                    put("X-Vertex-AI-LLM-Request-Type", "shared")
-                    if (speed == InferenceSpeed.FAST) put("X-Vertex-AI-LLM-Shared-Request-Type", "priority")
-                }).build())
-            } else {
-                builder.serviceTier(if (speed == InferenceSpeed.STANDARD) "standard" else "priority")
+        if (!forBatch) {
+            options.inferenceSpeed?.let { speed ->
+                if (vertexAi) {
+                    // Force shared serving so a provisioned reservation cannot mask the selected tier.
+                    builder.httpOptions(HttpOptions.builder().headers(buildMap {
+                        put("X-Vertex-AI-LLM-Request-Type", "shared")
+                        if (speed == InferenceSpeed.FAST) put("X-Vertex-AI-LLM-Shared-Request-Type", "priority")
+                    }).build())
+                } else {
+                    builder.serviceTier(if (speed == InferenceSpeed.STANDARD) "standard" else "priority")
+                }
             }
         }
         caching?.cachedContent?.let { builder.cachedContent(it.id) }
@@ -446,6 +475,14 @@ class GeminiProvider internal constructor(
     }
 
     private fun GenerateContentResponse.toPolyglot(request: ChatRequest): ChatResponse {
+        return toPolyglot(request.target, parseStructuredOutput = request.responseFormat != ResponseFormat.Text)
+    }
+
+    internal fun GenerateContentResponse.toPolyglot(
+        target: ModelTarget,
+        parseStructuredOutput: Boolean,
+        autoDetectJsonOutput: Boolean = false,
+    ): ChatResponse {
         val content = buildList {
             for (part in parts().orEmpty()) {
                 val partText = part.text().orElse(null)
@@ -467,8 +504,29 @@ class GeminiProvider internal constructor(
             .joinToString("") { it.text().orElse("") }
         val usage = usageMetadata().orElse(null)
         val text = content.filterIsInstance<ContentPart.Text>().joinToString("") { it.text }
+        val shouldParseStructured = if (parseStructuredOutput) {
+            text.isNotBlank()
+        } else if (autoDetectJsonOutput) {
+            val trimmed = text.trim()
+            (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+                (trimmed.startsWith("[") && trimmed.endsWith("]"))
+        } else {
+            false
+        }
+        val structuredOutput = if (shouldParseStructured) {
+            runCatching { JSON.parseToJsonElement(text) }.getOrNull()
+        } else {
+            null
+        }
+        val finishReason = candidates().orElse(emptyList())
+            .firstOrNull()
+            ?.finishReason()
+            ?.orElse(null)
+            ?.toString()
+            ?.toFinishReason()
+            ?: FinishReason.UNKNOWN
         return ChatResponse(
-            request.target,
+            target,
             content,
             Usage(
                 usage?.promptTokenCount()?.orElse(null)?.toLong(),
@@ -476,10 +534,8 @@ class GeminiProvider internal constructor(
                 usage?.thoughtsTokenCount()?.orElse(null)?.toLong(),
                 cacheReadInputTokens = usage?.cachedContentTokenCount()?.orElse(null)?.toLong(),
             ),
-            finishReason().toString().toFinishReason(),
-            if (request.responseFormat != ResponseFormat.Text && text.isNotBlank()) {
-                runCatching { JSON.parseToJsonElement(text) }.getOrNull()
-            } else null,
+            finishReason,
+            structuredOutput,
             responseId().orElse(null)?.let { mapOf("requestId" to it) }.orEmpty() + servingMetadata(),
             reasoning.takeIf { it.isNotEmpty() },
             webSources = WebSourceCollector().also { collectWebSources(it) }.toList(),
@@ -551,7 +607,7 @@ class GeminiProvider internal constructor(
         return ContentPart.ToolCall(id().orElse(callName), callName, arguments, thoughtSignature)
     }
 
-    private inline fun <T> sdkCall(block: () -> T): T = try {
+    internal inline fun <T> sdkCall(block: () -> T): T = try {
         block()
     } catch (error: ApiException) {
         val status = error.code()
@@ -589,9 +645,11 @@ class GeminiProvider internal constructor(
             Capability.DOCUMENT_INPUT,
             Capability.AUDIO_INPUT,
             Capability.EMBEDDINGS,
+            Capability.BATCH,
             Capability.MODEL_CATALOG,
         )
-        private val JSON = Json { ignoreUnknownKeys = true }
+        internal val JSON = Json { ignoreUnknownKeys = true }
+        internal const val DEFAULT_BATCH_INLINE_MAX_BYTES = 15 * 1024 * 1024
         private const val SERVER_TOOL_CALL_TYPE = "toolCall"
         private const val SERVER_TOOL_RESPONSE_TYPE = "toolResponse"
         private val WEB_SOURCE_TOOL_TYPES = setOf(
@@ -620,7 +678,7 @@ private fun JsonElement.toAny(): Any? = when (this) {
     is JsonPrimitive -> booleanOrNull ?: longOrNull ?: doubleOrNull ?: contentOrNull
 }
 
-private fun Any?.toJsonElement(): JsonElement = when (this) {
+internal fun Any?.toJsonElement(): JsonElement = when (this) {
     null -> JsonNull
     is JsonElement -> this
     is Map<*, *> -> JsonObject(entries.associate { (key, value) -> key.toString() to value.toJsonElement() })

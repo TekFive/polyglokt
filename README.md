@@ -6,16 +6,16 @@ The project is split into small Gradle modules. Add `polyglotkt-core` plus only 
 
 ## Modules
 
-| Artifact | Implementation | Chat | Stream | Tools | JSON schema | Embeddings |
-| --- | --- | :---: | :---: | :---: | :---: | :---: |
-| `polyglotkt-core` | Provider-neutral Kotlin API | — | — | — | — | — |
-| `polyglotkt-openai` | Official OpenAI Java SDK | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `polyglotkt-anthropic` | Official Anthropic Java SDK | ✓ | ✓ | ✓ | ✓ | — |
-| `polyglotkt-gemini` | Official Google Gen AI Java SDK | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `polyglotkt-bedrock` | Official AWS SDK for Kotlin | ✓ | ✓ | ✓ | — | — |
-| `polyglotkt-grok` | xAI preset over the OpenAI-compatible API | ✓ | ✓ | ✓ | ✓ | — |
-| `polyglotkt-openrouter` | First-class OpenRouter adapter (routing, PDF, web search, catalog) | ✓ | ✓ | ✓ | ✓ | ✓ |
-| `polyglotkt-openai-compatible` | OkHttp Chat Completions adapter | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Artifact | Implementation | Chat | Stream | Tools | JSON schema | Embeddings | Batch |
+| --- | --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `polyglotkt-core` | Provider-neutral Kotlin API | — | — | — | — | — | — |
+| `polyglotkt-openai` | Official OpenAI Java SDK | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `polyglotkt-anthropic` | Official Anthropic Java SDK | ✓ | ✓ | ✓ | ✓ | — | ✓ |
+| `polyglotkt-gemini` | Official Google Gen AI Java SDK | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `polyglotkt-bedrock` | Official AWS SDK for Kotlin | ✓ | ✓ | ✓ | — | — | — |
+| `polyglotkt-grok` | xAI preset over the OpenAI-compatible API | ✓ | ✓ | ✓ | ✓ | — | — |
+| `polyglotkt-openrouter` | First-class OpenRouter adapter (routing, PDF, web search, catalog) | ✓ | ✓ | ✓ | ✓ | ✓ | — |
+| `polyglotkt-openai-compatible` | OkHttp Chat Completions adapter | ✓ | ✓ | ✓ | ✓ | ✓ | — |
 
 Bedrock deliberately advertises only the portable Converse features currently implemented. Capabilities are checked before a request is sent, so unsupported behavior fails locally and predictably.
 
@@ -38,15 +38,15 @@ repositories {
 }
 
 dependencies {
-    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.4.0")
-    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.4.0")
+    implementation("org.tekfive.polyglotkt:polyglotkt-core:1.5.0")
+    implementation("org.tekfive.polyglotkt:polyglotkt-openai:1.5.0")
     // Add only what you use:
-    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.4.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.4.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.4.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.4.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-openrouter:1.4.0")
-    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.4.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-anthropic:1.5.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-gemini:1.5.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-bedrock:1.5.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-grok:1.5.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-openrouter:1.5.0")
+    // implementation("org.tekfive.polyglotkt:polyglotkt-openai-compatible:1.5.0")
 }
 ```
 
@@ -61,7 +61,7 @@ repositories {
 }
 
 dependencies {
-    val polyglotKtVersion = "v1.4.0" // release tag or commit hash
+    val polyglotKtVersion = "v1.5.0" // release tag or commit hash
     implementation("com.github.TekFive.polyglotkt:polyglotkt-core:$polyglotKtVersion")
     implementation("com.github.TekFive.polyglotkt:polyglotkt-openrouter:$polyglotKtVersion")
 }
@@ -425,6 +425,31 @@ for (model in models) {
 ```
 
 `ProviderModelInfo` captures OpenRouter's full catalog (`canonicalSlug`, `contextLength`, `maxOutputTokens`, `architecture`, `pricing`, `topProvider`, `supportedParameters`, `defaultParameters`, `perRequestLimits`, `huggingFaceId`, `expirationDate`, capability flags, and `rawMetadata`). OpenAI, Anthropic, Gemini, Grok, and OpenAI-compatible providers also implement `ModelCatalogProvider`, leaving unsupported fields `null` or empty. Bedrock uses only `bedrockruntime` and does not advertise `Capability.MODEL_CATALOG`.
+
+### Batch processing
+
+Providers that implement `BatchProvider` advertise `Capability.BATCH` and support asynchronous batch execution through `PolyglotClient`:
+
+```kotlin
+val handle = client.submitBatch(
+    listOf(
+        BatchItem("doc-1", ChatRequest(target, listOf(Message.user("Summarize doc 1")))),
+        BatchItem("doc-2", ChatRequest(target, listOf(Message.user("Summarize doc 2")))),
+    ),
+)
+
+val status = client.batchStatus(handle)
+if (status.state == BatchState.COMPLETED) {
+    val results = client.batchResults(handle)
+    // Clean up provider-side batch records and uploaded Files API artifacts when finished.
+    client.deleteBatch(handle)
+}
+```
+
+- **OpenAI (`OpenAiProvider`):** Serializes requests into JSONL, uploads via Files API (`purpose = "batch"`), submits to `/v1/chat/completions` or `/v1/responses` (all items in one batch must use the same endpoint), parses both output and error files, and deletes input/output/error files on `deleteBatch`.
+- **Anthropic (`AnthropicProvider`):** Uses the Message Batches API (`custom_id` validated against `^[a-zA-Z0-9_-]{1,64}$`), streams JSONL results, maps `succeeded`/`errored`/`canceled`/`expired` outcomes, and supports `cancelBatch` and `deleteBatch`.
+- **Gemini (`GeminiProvider`, Gemini Developer API):** Requires a single target model per batch; submits inlined requests (with restart-safe `metadata["key"]`) up to 15 MiB and switches automatically to Files API JSONL uploads above that threshold; supports `cancelBatch` and deletes both the batch job and input/output files on `deleteBatch`. (Vertex AI batch jobs are not supported and throw `UnsupportedCapabilityException`.)
+- **Validation:** `submitBatch` validates non-empty unique item IDs, single target provider, per-item `ChatRequest` capabilities, and rejects `InferenceSpeed.FAST` / `InferenceSpeed.ULTRAFAST` before any network I/O.
 
 ### OpenAI-compatible services
 

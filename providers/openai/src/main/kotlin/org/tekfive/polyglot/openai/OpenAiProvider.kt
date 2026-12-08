@@ -40,6 +40,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
+import org.tekfive.polyglot.BatchHandle
+import org.tekfive.polyglot.BatchItem
+import org.tekfive.polyglot.BatchProvider
+import org.tekfive.polyglot.BatchResult
+import org.tekfive.polyglot.BatchStatus
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.ChatProvider
 import org.tekfive.polyglot.validateWebSearch
@@ -52,6 +57,7 @@ import org.tekfive.polyglot.EmbeddingResponse
 import org.tekfive.polyglot.FinishReason
 import org.tekfive.polyglot.MessageRole
 import org.tekfive.polyglot.ModelCatalogProvider
+import org.tekfive.polyglot.ModelTarget
 import org.tekfive.polyglot.ProviderErrorKind
 import org.tekfive.polyglot.ProviderException
 import org.tekfive.polyglot.ProviderId
@@ -83,7 +89,7 @@ class OpenAiConfig(
 
 class OpenAiProvider private constructor(
     private val client: OpenAIClient,
-) : ChatProvider, EmbeddingProvider, ModelCatalogProvider, AutoCloseable {
+) : ChatProvider, EmbeddingProvider, BatchProvider, ModelCatalogProvider, AutoCloseable {
     constructor(config: OpenAiConfig) : this(
         OpenAIOkHttpClient.builder()
             .apiKey(config.apiKey)
@@ -101,7 +107,7 @@ class OpenAiProvider private constructor(
 
     override suspend fun complete(request: ChatRequest): ChatResponse = withContext(Dispatchers.IO) {
         request.validateWebSearch(this@OpenAiProvider)
-        if (request.webSearch != null) {
+        if (request.usesResponsesApi()) {
             sdkCall { client.responses().create(request.toResponsesParams(this@OpenAiProvider)).toPolyglot(request) }
         } else {
             sdkCall { client.chat().completions().create(request.toSdk()) }.toPolyglot(request)
@@ -110,7 +116,7 @@ class OpenAiProvider private constructor(
 
     override fun stream(request: ChatRequest): Flow<StreamEvent> = flow {
         request.validateWebSearch(this@OpenAiProvider)
-        if (request.webSearch != null) {
+        if (request.usesResponsesApi()) {
             emitAll(streamResponses(client, request, request.toResponsesParams(this@OpenAiProvider)))
             return@flow
         }
@@ -192,9 +198,19 @@ class OpenAiProvider private constructor(
         }
     }
 
+    override suspend fun submit(items: List<BatchItem>): BatchHandle = submitOpenAiBatch(client, items)
+
+    override suspend fun status(handle: BatchHandle): BatchStatus = retrieveOpenAiBatchStatus(client, handle)
+
+    override suspend fun results(handle: BatchHandle): List<BatchResult> = fetchOpenAiBatchResults(client, handle)
+
+    override suspend fun cancel(handle: BatchHandle): BatchStatus = cancelOpenAiBatch(client, handle)
+
+    override suspend fun delete(handle: BatchHandle) = deleteOpenAiBatch(client, handle)
+
     override fun close() = client.close()
 
-    private fun ChatRequest.toSdk(): ChatCompletionCreateParams {
+    internal fun ChatRequest.toSdk(): ChatCompletionCreateParams {
         validateCaching(this@OpenAiProvider)
         validateInferenceSpeed(this@OpenAiProvider)
         val builder = ChatCompletionCreateParams.builder().model(target.model)
@@ -300,7 +316,19 @@ class OpenAiProvider private constructor(
         return builder.build()
     }
 
-    private fun ChatCompletion.toPolyglot(request: ChatRequest): ChatResponse {
+    private fun ChatCompletion.toPolyglot(request: ChatRequest): ChatResponse = toPolyglot(
+        target = request.target,
+        parseStructuredOutput = { text ->
+            if (request.responseFormat != ResponseFormat.Text && text.isNotBlank()) {
+                runCatching { JSON.parseToJsonElement(text) }.getOrNull()
+            } else null
+        },
+    )
+
+    internal fun ChatCompletion.toPolyglot(
+        target: ModelTarget,
+        parseStructuredOutput: (String) -> JsonElement?,
+    ): ChatResponse {
         val choice = choices().firstOrNull()
             ?: throw providerError(ProviderErrorKind.INVALID_RESPONSE, "OpenAI returned no choices")
         val message = choice.message()
@@ -312,13 +340,11 @@ class OpenAiProvider private constructor(
         }
         val text = content.filterIsInstance<ContentPart.Text>().joinToString("") { it.text }
         return ChatResponse(
-            request.target,
+            target,
             content,
             usage().orElse(null)?.toUsage() ?: Usage(),
             choice.finishReason().asString().toFinishReason(),
-            if (request.responseFormat != ResponseFormat.Text && text.isNotBlank()) {
-                runCatching { JSON.parseToJsonElement(text) }.getOrNull()
-            } else null,
+            parseStructuredOutput(text),
             buildMap {
                 put("requestId", id())
                 serviceTier().orElse(null)?.let { put("serviceTier", it.asString()) }
@@ -383,9 +409,10 @@ class OpenAiProvider private constructor(
             Capability.TOOLS,
             Capability.REASONING,
             Capability.EMBEDDINGS,
+            Capability.BATCH,
             Capability.MODEL_CATALOG,
         )
-        private val JSON = Json { ignoreUnknownKeys = true }
+        internal val JSON = Json { ignoreUnknownKeys = true }
     }
 }
 

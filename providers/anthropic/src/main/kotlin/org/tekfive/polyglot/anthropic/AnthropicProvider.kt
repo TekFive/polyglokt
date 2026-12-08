@@ -42,6 +42,11 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
+import org.tekfive.polyglot.BatchHandle
+import org.tekfive.polyglot.BatchItem
+import org.tekfive.polyglot.BatchProvider
+import org.tekfive.polyglot.BatchResult
+import org.tekfive.polyglot.BatchStatus
 import org.tekfive.polyglot.Capability
 import org.tekfive.polyglot.UnsupportedCapabilityException
 import org.tekfive.polyglot.ChatProvider
@@ -53,6 +58,7 @@ import org.tekfive.polyglot.ContentPart
 import org.tekfive.polyglot.FinishReason
 import org.tekfive.polyglot.MessageRole
 import org.tekfive.polyglot.ModelCatalogProvider
+import org.tekfive.polyglot.ModelTarget
 import org.tekfive.polyglot.ProviderErrorKind
 import org.tekfive.polyglot.ProviderException
 import org.tekfive.polyglot.ProviderId
@@ -84,7 +90,7 @@ class AnthropicConfig(
 
 class AnthropicProvider private constructor(
     private val client: AnthropicClient,
-) : ChatProvider, ModelCatalogProvider, AutoCloseable {
+) : ChatProvider, BatchProvider, ModelCatalogProvider, AutoCloseable {
     constructor(config: AnthropicConfig) : this(createClient(config))
 
     override val id = ID
@@ -166,10 +172,20 @@ class AnthropicProvider private constructor(
         }
     }
 
+    override suspend fun submit(items: List<BatchItem>): BatchHandle = submitAnthropicBatch(client, items)
+
+    override suspend fun status(handle: BatchHandle): BatchStatus = retrieveAnthropicBatchStatus(client, handle)
+
+    override suspend fun results(handle: BatchHandle): List<BatchResult> = fetchAnthropicBatchResults(client, handle)
+
+    override suspend fun cancel(handle: BatchHandle): BatchStatus = cancelAnthropicBatch(client, handle)
+
+    override suspend fun delete(handle: BatchHandle) = deleteAnthropicBatch(client, handle)
+
     override fun close() = client.close()
 
     @Suppress("DEPRECATION")
-    private fun ChatRequest.toSdk(): MessageCreateParams {
+    internal fun ChatRequest.toSdk(): MessageCreateParams {
         validateCaching(this@AnthropicProvider)
         validateInferenceSpeed(this@AnthropicProvider)
         validateWebSearch(this@AnthropicProvider)
@@ -302,7 +318,19 @@ class AnthropicProvider private constructor(
         return builder.build()
     }
 
-    private fun Message.toPolyglot(request: ChatRequest): ChatResponse {
+    private fun Message.toPolyglot(request: ChatRequest): ChatResponse = toPolyglot(
+        target = request.target,
+        parseStructuredOutput = { text ->
+            if (request.responseFormat is ResponseFormat.JsonSchema && text.isNotBlank()) {
+                runCatching { JSON.parseToJsonElement(text) }.getOrNull()
+            } else null
+        },
+    )
+
+    internal fun Message.toPolyglot(
+        target: ModelTarget,
+        parseStructuredOutput: (String) -> JsonElement?,
+    ): ChatResponse {
         val sources = WebSourceCollector()
         val content = buildList {
             content().forEach { block ->
@@ -330,7 +358,7 @@ class AnthropicProvider private constructor(
         val reasoning = content().filter { it.isThinking() }.joinToString("") { it.asThinking().thinking() }
         val text = content.filterIsInstance<ContentPart.Text>().joinToString("") { it.text }
         return ChatResponse(
-            request.target,
+            target,
             content,
             Usage(
                 inputTokens = usage().inputTokens() + usage().cacheReadInputTokens().orElse(0L) + usage().cacheCreationInputTokens().orElse(0L),
@@ -339,9 +367,7 @@ class AnthropicProvider private constructor(
                 cacheWriteInputTokens = usage().cacheCreationInputTokens().orElse(null),
             ),
             stopReason().orElse(null)?.asString().toFinishReason(),
-            if (request.responseFormat is ResponseFormat.JsonSchema && text.isNotBlank()) {
-                runCatching { JSON.parseToJsonElement(text) }.getOrNull()
-            } else null,
+            parseStructuredOutput(text),
             buildMap {
                 put("requestId", id())
                 usage()._additionalProperties()["speed"]?.asString()?.orElse(null)?.let { put("inferenceSpeed", it) }
@@ -351,13 +377,13 @@ class AnthropicProvider private constructor(
         )
     }
 
-    private inline fun <T> sdkCall(block: () -> T): T = try {
+    internal inline fun <T> sdkCall(block: () -> T): T = try {
         block()
     } catch (error: AnthropicException) {
         throw error.toProviderException()
     }
 
-    private fun AnthropicException.toProviderException(): ProviderException {
+    internal fun AnthropicException.toProviderException(): ProviderException {
         val status = (this as? AnthropicServiceException)?.statusCode()
         val kind = when (status) {
             400, 422 -> ProviderErrorKind.INVALID_REQUEST
@@ -410,9 +436,10 @@ class AnthropicProvider private constructor(
             Capability.STRUCTURED_OUTPUT,
             Capability.TOOLS,
             Capability.REASONING,
+            Capability.BATCH,
             Capability.MODEL_CATALOG,
         )
-        private val JSON = Json { ignoreUnknownKeys = true }
+        internal val JSON = Json { ignoreUnknownKeys = true }
     }
 }
 
